@@ -117,7 +117,31 @@ sql/migrations/  Postgres schema (opportunities, orders, fills, P&L, latency)
       via `tracing::warn` - explicit test proves local state ends up
       matching the exchange exactly (not a blend) and a second reconcile
       pass comes back clean. 18 new tests (117 total in the workspace).
-- [ ] Phase 8 — Cold path Postgres + Python jobs
+- [x] **Phase 8** — Cold path Postgres + Python jobs:
+      `sql/migrations/0001_initial_schema.sql` (opportunities, trades,
+      orders, fills, latency_stages, reconciliation_corrections, daily_pnl,
+      parameter_versions) - applied against a real local Postgres 16
+      instance and round-tripped with real inserts/reads, not just eyeballed
+      SQL. `backtest/arb_math.py` + `replay.py` mirror the Rust VWAP/net-edge
+      math (documented as the research/backtest copy, not the execution
+      authority, and must be kept in sync with Rust by hand) to replay
+      recorded book snapshots into historical opportunities.
+      `analytics/metrics.py` computes net edge, paired-execution %,
+      partial-fill rate, avg captured edge, slippage, fees, leg-loss rate,
+      profit factor, max drawdown, capital utilization, latency percentiles,
+      and throughput, all as pure pandas transforms. `optimizer/tune.py` is
+      a bounded, rule-based adaptive controller (not a trained model - out
+      of scope) that nudges slippage/safety-buffer/min-net-edge toward
+      realized outcomes, one clamped step per run; `param_writer.py` writes
+      the result as a new versioned parameter file, never into Rust's
+      runtime state. `optimizer/__main__.py` wires DB -> analytics -> tune
+      -> param_writer into one runnable job - smoke-tested end-to-end
+      against real seeded Postgres data (25 trades, 20% unwind rate), which
+      caught and fixed a real bug: `profit_factor` was only looking at
+      `COMPLETE` trades and silently ignoring realized losses from unwound
+      trades (now fixed, with a regression test). 37 new Python tests (60
+      total; 2 are DB integration tests against the real local Postgres
+      instance, auto-skipped if none is reachable).
 - [ ] Phase 9 — Capital scaling pure function
 - [ ] Phase 10 — Modes + LIVE gating
 - [ ] Phase 11 — Full test suite (integration, replay, fault-injection, kill-switch)
@@ -134,6 +158,14 @@ Python:
 cd python && python3 -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
 pytest -q
+```
+
+Postgres (optional - the 2 DB integration tests auto-skip without it):
+```
+createdb spreadforge
+psql -d spreadforge -f sql/migrations/0001_initial_schema.sql
+# DATABASE_URL in .env / the environment should point at it, e.g.
+# postgresql://postgres:<password>@127.0.0.1:5432/spreadforge
 ```
 
 ## Modes
