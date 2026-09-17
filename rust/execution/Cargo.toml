@@ -9,6 +9,7 @@ spreadforge-common.workspace = true
 spreadforge-book.workspace = true
 spreadforge-arb.workspace = true
 spreadforge-risk.workspace = true
+spreadforge-events.workspace = true
 tokio.workspace = true
 serde.workspace = true
 tracing.workspace = true

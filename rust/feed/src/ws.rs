@@ -22,6 +22,7 @@ use futures_util::{SinkExt, StreamExt};
 use rand::{rngs::StdRng, SeedableRng};
 use spreadforge_book::BookStore;
 use spreadforge_common::{FeedTimestamp, TokenId};
+use spreadforge_events::EventBus;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::RwLock;
@@ -68,16 +69,46 @@ pub struct FeedEngine {
     cfg: FeedEngineConfig,
     rest: RestSnapshotClient,
     store: Arc<RwLock<BookStore>>,
+    /// Optional publish target for `spreadforge_events::Event::BookUpdate`.
+    /// Purely additive observability - absent (`None`) by default, and
+    /// nothing in the feed/resync/reconnect logic above reads or branches
+    /// on it, so wiring a bus in never changes what the engine does, only
+    /// what it also reports.
+    event_bus: Option<EventBus>,
 }
 
 impl FeedEngine {
     pub fn new(cfg: FeedEngineConfig, store: Arc<RwLock<BookStore>>) -> Self {
         let rest = RestSnapshotClient::new(cfg.rest_url.clone());
-        Self { cfg, rest, store }
+        Self {
+            cfg,
+            rest,
+            store,
+            event_bus: None,
+        }
+    }
+
+    pub fn with_event_bus(mut self, bus: EventBus) -> Self {
+        self.event_bus = Some(bus);
+        self
     }
 
     pub fn store(&self) -> Arc<RwLock<BookStore>> {
         self.store.clone()
+    }
+
+    async fn publish_book_update(&self, token_id: &TokenId, received_at: FeedTimestamp) {
+        let Some(bus) = &self.event_bus else { return };
+        let store = self.store.read().await;
+        let Some(book) = store.get(token_id) else {
+            return;
+        };
+        bus.publish(spreadforge_events::Event::BookUpdate {
+            token_id: token_id.clone(),
+            best_bid: book.best_bid().map(|(p, _)| p.to_string()),
+            best_ask: book.best_ask().map(|(p, _)| p.to_string()),
+            at: received_at.inner(),
+        });
     }
 
     /// Bootstraps every token via REST, then runs the WS loop forever,
@@ -242,9 +273,11 @@ impl FeedEngine {
                     return;
                 }
                 drop(store);
+                let token_id = TokenId::from(asset_id);
+                self.publish_book_update(&token_id, received_at).await;
                 let _ = event_tx
                     .send(FeedEvent {
-                        token_id: TokenId::from(asset_id),
+                        token_id,
                         received_at,
                         kind: FeedEventKind::Snapshot,
                     })
@@ -286,6 +319,7 @@ impl FeedEngine {
                             let _ = apply_snapshot_summary(&mut store, &summary, received_at);
                         }
                     }
+                    self.publish_book_update(&token_id, received_at).await;
                     let _ = event_tx
                         .send(FeedEvent {
                             token_id,
@@ -420,5 +454,77 @@ mod tests {
         // PONG isn't valid JSON, so the envelope parser drops it; the
         // caller (handle_text_message) special-cases it before parsing.
         assert!(parse_message_envelope("PONG").is_empty());
+    }
+
+    #[tokio::test]
+    async fn publish_book_update_is_a_silent_no_op_without_a_configured_bus() {
+        let store = Arc::new(RwLock::new(BookStore::new()));
+        let engine = FeedEngine::new(FeedEngineConfig::default(), store);
+        // No bus configured - must not panic, must simply do nothing.
+        engine
+            .publish_book_update(&TokenId::from("tok"), FeedTimestamp::now())
+            .await;
+    }
+
+    #[tokio::test]
+    async fn publish_book_update_emits_best_bid_ask_when_a_bus_is_configured() {
+        use rust_decimal_macros::dec;
+        use spreadforge_common::{Price, Size};
+
+        let store = Arc::new(RwLock::new(BookStore::new()));
+        {
+            let mut s = store.write().await;
+            s.apply_snapshot(
+                TokenId::from("tok"),
+                Price::new(dec!(0.01)).unwrap(),
+                Size::new(dec!(1)).unwrap(),
+                false,
+                vec![(
+                    Price::new(dec!(0.40)).unwrap(),
+                    Size::new(dec!(10)).unwrap(),
+                )],
+                vec![(
+                    Price::new(dec!(0.45)).unwrap(),
+                    Size::new(dec!(10)).unwrap(),
+                )],
+                None,
+                FeedTimestamp::now(),
+            );
+        }
+
+        let bus = EventBus::default();
+        let mut rx = bus.subscribe();
+        let engine = FeedEngine::new(FeedEngineConfig::default(), store).with_event_bus(bus);
+
+        engine
+            .publish_book_update(&TokenId::from("tok"), FeedTimestamp::now())
+            .await;
+
+        match rx.try_recv().unwrap() {
+            spreadforge_events::Event::BookUpdate {
+                token_id,
+                best_bid,
+                best_ask,
+                ..
+            } => {
+                assert_eq!(token_id, TokenId::from("tok"));
+                assert_eq!(best_bid.as_deref(), Some("0.40"));
+                assert_eq!(best_ask.as_deref(), Some("0.45"));
+            }
+            other => panic!("unexpected event {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn publish_book_update_is_a_no_op_for_a_token_with_no_book_yet() {
+        let store = Arc::new(RwLock::new(BookStore::new()));
+        let bus = EventBus::default();
+        let mut rx = bus.subscribe();
+        let engine = FeedEngine::new(FeedEngineConfig::default(), store).with_event_bus(bus);
+
+        engine
+            .publish_book_update(&TokenId::from("never-snapshotted"), FeedTimestamp::now())
+            .await;
+        assert!(rx.try_recv().is_err());
     }
 }
