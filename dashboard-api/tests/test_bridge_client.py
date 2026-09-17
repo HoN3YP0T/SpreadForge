@@ -40,6 +40,42 @@ async def test_send_command_raises_bridge_error_when_unreachable():
 
 
 @pytest.mark.asyncio
+async def test_get_state_returns_bridge_snapshot_verbatim():
+    client = BridgeClient("http://127.0.0.1:8100", "ws://127.0.0.1:8100/ws/events")
+    try:
+        with respx.mock(assert_all_called=True) as mock:
+            mock.get("http://127.0.0.1:8100/state").mock(
+                return_value=Response(
+                    200,
+                    json={
+                        "trading_status": "PAUSED",
+                        "strategy_thresholds": {},
+                        "live_mode_unlocked": False,
+                        "command_version": 3,
+                        "accounts": [],
+                    },
+                )
+            )
+            result = await client.get_state()
+        assert result["command_version"] == 3
+        assert result["accounts"] == []
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_get_state_raises_bridge_error_when_unreachable():
+    client = BridgeClient("http://127.0.0.1:8100", "ws://127.0.0.1:8100/ws/events")
+    try:
+        with respx.mock(assert_all_called=True) as mock:
+            mock.get("http://127.0.0.1:8100/state").mock(return_value=Response(500))
+            with pytest.raises(BridgeError):
+                await client.get_state()
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
 async def test_health_false_when_unreachable():
     client = BridgeClient("http://127.0.0.1:8100", "ws://127.0.0.1:8100/ws/events")
     try:

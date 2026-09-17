@@ -88,6 +88,16 @@ async def post_command(request: CommandRequest) -> CommandResponse:
     )
 
 
+@app.get("/api/state")
+async def get_state() -> dict:
+    """First-paint snapshot; the frontend calls this once on load then
+    switches entirely to /ws/events for live updates."""
+    try:
+        return await app.state.bridge.get_state()
+    except BridgeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
 @app.websocket("/ws/events")
 async def ws_events(websocket: WebSocket) -> None:
     """Relays the bridge's live event stream to this browser client -

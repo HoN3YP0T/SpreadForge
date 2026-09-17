@@ -3,6 +3,7 @@
 //! logic lives in `command.rs` and `spreadforge_events`.
 
 use crate::command::{validate_and_apply, CommandOutcome, DashboardCommand};
+use crate::snapshot::{build_snapshot, StateSnapshot};
 use crate::state::BridgeState;
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
@@ -15,6 +16,7 @@ use std::sync::Arc;
 pub fn build_router(state: Arc<BridgeState>) -> Router {
     Router::new()
         .route("/command", post(command_handler))
+        .route("/state", get(state_handler))
         .route("/ws/events", get(ws_handler))
         .route("/health", get(health_handler))
         .with_state(state)
@@ -55,6 +57,13 @@ async fn command_handler(
 
 async fn health_handler() -> &'static str {
     "ok"
+}
+
+/// A dashboard client calls this once on connect for its first paint, then
+/// relies on `GET /ws/events` for live deltas - no polling loop against
+/// this route.
+async fn state_handler(State(state): State<Arc<BridgeState>>) -> Json<StateSnapshot> {
+    Json(build_snapshot(&state))
 }
 
 async fn ws_handler(
@@ -137,5 +146,23 @@ mod tests {
         };
         let resp2 = command_handler(State(state), Json(req2)).await;
         assert_eq!(resp2.0.command_version, 2);
+    }
+
+    #[tokio::test]
+    async fn state_endpoint_reflects_applied_commands() {
+        let state = test_state();
+        let req = CommandRequest {
+            actor: "ops@example.com".into(),
+            command: DashboardCommand::AccountCreate {
+                label: "desk-1".into(),
+                mode: spreadforge_accounts::AccountMode::Paper,
+                capital_allocation: dec!(1000),
+            },
+        };
+        let _ = command_handler(State(state.clone()), Json(req)).await;
+
+        let snapshot = state_handler(State(state)).await;
+        assert_eq!(snapshot.0.accounts.len(), 1);
+        assert_eq!(snapshot.0.command_version, 1);
     }
 }

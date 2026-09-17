@@ -83,4 +83,11 @@ impl BridgeState {
     pub fn next_command_version(&self) -> u64 {
         self.command_version.fetch_add(1, Ordering::SeqCst) + 1
     }
+
+    /// Read-only peek at the current version, for snapshot responses - never
+    /// increments (only `next_command_version`, called once per applied
+    /// command, does that).
+    pub fn current_command_version(&self) -> u64 {
+        self.command_version.load(Ordering::SeqCst)
+    }
 }

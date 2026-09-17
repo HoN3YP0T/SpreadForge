@@ -7,7 +7,9 @@
 
 pub mod command;
 pub mod server;
+pub mod snapshot;
 pub mod state;
 
 pub use command::{validate_and_apply, CommandOutcome, DashboardCommand};
+pub use snapshot::{build_snapshot, AccountSnapshot, StateSnapshot};
 pub use state::{BridgeState, PlatformCeilings, StrategyThresholds, TradingStatus};

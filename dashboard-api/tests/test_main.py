@@ -83,6 +83,35 @@ def test_command_returns_502_when_bridge_unreachable():
     assert resp.status_code == 502
 
 
+def test_state_forwards_bridge_snapshot():
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get("http://127.0.0.1:8100/state").mock(
+            return_value=Response(
+                200,
+                json={
+                    "trading_status": "RUNNING",
+                    "strategy_thresholds": {},
+                    "live_mode_unlocked": False,
+                    "command_version": 5,
+                    "accounts": [],
+                },
+            )
+        )
+        with TestClient(app) as client:
+            resp = client.get("/api/state")
+    assert resp.status_code == 200
+    assert resp.json()["command_version"] == 5
+    assert resp.json()["trading_status"] == "RUNNING"
+
+
+def test_state_returns_502_when_bridge_unreachable():
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get("http://127.0.0.1:8100/state").mock(return_value=Response(500))
+        with TestClient(app) as client:
+            resp = client.get("/api/state")
+    assert resp.status_code == 502
+
+
 def test_analytics_summary_returns_shape_even_with_empty_tables():
     with TestClient(app) as client:
         resp = client.get("/api/analytics/summary")

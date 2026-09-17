@@ -42,6 +42,18 @@ class BridgeClient:
             raise BridgeError(f"dashboard-bridge unreachable or errored: {exc}") from exc
         return resp.json()
 
+    async def get_state(self) -> dict[str, Any]:
+        """A full, secrets-free snapshot of current bridge state (trading
+        status, thresholds, accounts) for a dashboard client's first paint -
+        the "fetch once" half of live state push; `stream_events` below is
+        the "then subscribe to deltas, never poll" half."""
+        try:
+            resp = await self._http.get(f"{self._bridge_url}/state")
+            resp.raise_for_status()
+        except httpx.HTTPError as exc:
+            raise BridgeError(f"dashboard-bridge unreachable or errored: {exc}") from exc
+        return resp.json()
+
     async def health(self) -> bool:
         try:
             resp = await self._http.get(f"{self._bridge_url}/health")

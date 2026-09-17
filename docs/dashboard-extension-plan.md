@@ -107,8 +107,32 @@ each step lands so a new session can resume without re-deriving context.
         `KillSwitchTriggered` event arrived over a real WebSocket connected
         to `ws://127.0.0.1:8000/ws/events` - a real bus event crossing
         Rust -> bridge -> FastAPI -> browser-side socket, not a mocked one.
-- [ ] **Step 5 - Live state push** (WS fan-out from bridge through FastAPI
-      to browser clients, no polling).
+- [x] **Step 5 - Live state push.** Two halves, no polling in either:
+      - **Fetch-once snapshot**: `rust/dashboard-bridge/src/snapshot.rs`
+        (`build_snapshot`) assembles a secrets-free `StateSnapshot` (trading
+        status, strategy thresholds, `live_mode_unlocked`, current command
+        version, and one `AccountSnapshot` per account - balances, equity,
+        positions, concurrent trades, open orders, unhedged notional, daily
+        P&L, kill-switch-tripped - built only from the public accessors
+        `spreadforge_accounts`/`spreadforge_risk` already expose) served at
+        `GET /state` (`server.rs`) and proxied verbatim at
+        `GET /api/state` (`dashboard-api/spreadforge_dashboard_api/main.py`
+        + `BridgeClient.get_state`).
+      - **Live deltas**: the `GET /ws/events` relay built in Step 4e,
+        already proxied end-to-end through `dashboard-api`'s
+        `GET /ws/events`.
+      - A dashboard client's contract is: call `/api/state` once on
+        connect, then `/ws/events` for every update after - never poll
+        `/api/state`.
+      - Tests: `snapshot.rs` has a test asserting the serialized JSON never
+        contains `api_key`/`api_secret`/`api_passphrase`/`ciphertext`/
+        `nonce` (secret-exposure check) and one asserting
+        `command_version` tracks applied commands; `server.rs` has a
+        `/state`-after-`AccountCreate` test. `dashboard-api` adds
+        `get_state`/`/api/state` unit tests (verbatim forwarding, 502 on
+        bridge-unreachable). Verified live: `curl localhost:8100/state`
+        and `curl localhost:8000/api/state` both reflect an account
+        created through the full command stack in the same run.
 - [ ] **Step 6 - Frontend** (React+TS+Vite dark terminal UI, 6 panels).
 - [ ] **Step 7 - Controls wired to the Dashboard API** (frontend calls the
       same command endpoint every time).
@@ -128,6 +152,7 @@ cargo run -p spreadforge-dashboard-bridge --bin dashboard-bridge
 curl -s localhost:8100/health
 curl -s -X POST localhost:8100/command -H 'content-type: application/json' \
   -d '{"actor":"you","command":{"type":"Start"}}'
+curl -s localhost:8100/state   # secrets-free snapshot for first paint
 ```
 
 ```
