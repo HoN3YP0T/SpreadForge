@@ -1,0 +1,122 @@
+# Multi-account manager + trading-terminal dashboard - build plan
+
+Extension to the base SpreadForge system (see root `README.md` for the
+11-phase hot/cold-path build this sits on top of). This doc is the
+continuity anchor for this specific extension - update its checklist as
+each step lands so a new session can resume without re-deriving context.
+
+## Locked architecture decisions (already made, do not re-litigate)
+
+- **Dashboard API is Python/FastAPI** (`dashboard-api/`), a separate
+  service. It does request validation, command versioning, audit logging,
+  and serves the frontend + historical analytics (reusing
+  `python/spreadforge/analytics/metrics.py` directly - single source of
+  truth, never recomputed differently).
+- **`dashboard-bridge` (Rust, `rust/dashboard-bridge/`, axum)** is the thin
+  bridge living inside the hot-path process boundary. It is the *only*
+  path in or out of Rust state: a WebSocket (`GET /ws/events`) relays the
+  in-process event bus out as JSON, and one HTTP endpoint
+  (`POST /command`) is the single validated, atomic, audited path for
+  every dashboard-originated state change. FastAPI never mutates Rust
+  state directly - it always calls through this bridge.
+- **Event bus** = `tokio::sync::broadcast` (already part of the approved
+  `tokio` dependency), wrapped in `spreadforge-events::EventBus`. No new
+  message-bus crate was needed.
+- **New approved dependencies**: `axum` (HTTP+WS server), `aes-gcm`
+  (credential encryption at rest). **Frontend**: React + TypeScript + Vite.
+- **Hard constraint honored throughout**: `arb`, `execution`, and `risk`'s
+  decision-logic files are never modified for this extension. Every
+  event-emission point is a new sibling file (`emit.rs`) that calls
+  straight through to the existing unchanged function. Multi-account
+  support reuses `spreadforge_risk::{RiskLimits, RiskState, KillSwitch,
+  pre_trade_check}` completely unchanged, one instance per account - there
+  is no second enforcement path anywhere in this extension.
+
+## Status
+
+- [x] **Step 1 - Account model + secrets.** `rust/accounts/`:
+      `Account`/`AccountMode`/`AccountBalances`/`AccountContext`/
+      `AccountRegistry` (HashMap-per-account isolation - each account's
+      RiskLimits/RiskState/KillSwitch/balances live in their own map
+      entry). `secrets.rs`: AES-256-GCM at rest, SHA-256-derived key from
+      an env-var master key, `mask_secret()` is the only credential form
+      ever allowed outside the signing path. `sql/migrations/
+      0002_dashboard_accounts.sql` applied and round-tripped against the
+      real local Postgres instance. 17 tests.
+- [x] **Step 2 - Capital allocator.** `rust/accounts/src/allocator.rs`:
+      `allocate_to_accounts` (manual: explicit validated amounts;
+      automatic: weighted by each enabled account's remaining risk
+      budget) and `allocate_opportunity_capital` (thin EV-scaling wrapper
+      around Phase 9's `risk::position_size`, unchanged). 12 tests.
+- [x] **Step 3 - Event bus.** `rust/events/`: typed `Event` enum
+      (BookUpdate, OpportunityFound/Rejected, StateTransition, Fill,
+      RiskCheck, KillSwitchTriggered/Reset, ReconciliationResult) +
+      `EventBus`. Emission wired into `arb/src/emit.rs`,
+      `execution/src/emit.rs`, `risk/src/emit.rs`, `recon/src/emit.rs`
+      (all new sibling files, zero existing decision-logic files touched)
+      and directly into `feed/src/ws.rs` (unrestricted crate, optional
+      `event_bus` field, additive). 19 tests.
+- [~] **Step 4 - Dashboard API control path.** In progress.
+      - [x] 4a-4d: `rust/dashboard-bridge/src/command.rs` -
+        `DashboardCommand` enum covering every control the spec lists
+        (global start/pause/stopNew/cancel/emergencyHedge/
+        emergencyUnwind/killSwitch; per-account create/enable/disable/
+        setMode/setLimits/killSwitchReset; capital allocation
+        manual/automatic; per-strategy thresholds) and
+        `validate_and_apply` - the single path every command goes
+        through. `AccountSetLimits` and `StrategySetThresholds` validate
+        every field against `PlatformCeilings` (sourced from the same
+        signed risk-limits file Phase 10's LIVE gate uses) and reject
+        with a specific per-field reason if exceeded.
+        `AllocateCapitalManual/Automatic` reuse Step 2's
+        `allocate_to_accounts` unchanged. `AccountSetMode` to LIVE reuses
+        Phase 10's signed-file+confirm gate rather than inventing a
+        second one.
+      - [x] 4e: `rust/dashboard-bridge/src/server.rs` - axum router,
+        `POST /command` (versioned, logs actor+accepted+reason via
+        `tracing`), `GET /ws/events` (bus relay), `GET /health`.
+        `main.rs` refuses to bind to any non-loopback address (enforced
+        in code, not just convention).
+      - [ ] Command audit persistence to `dashboard_commands` (currently
+        `tracing`-logged only; Postgres write-through not yet wired).
+      - [ ] 4f: FastAPI `dashboard-api/` orchestration layer - not started.
+- [ ] **Step 5 - Live state push** (WS fan-out from bridge through FastAPI
+      to browser clients, no polling).
+- [ ] **Step 6 - Frontend** (React+TS+Vite dark terminal UI, 6 panels).
+- [ ] **Step 7 - Controls wired to the Dashboard API** (frontend calls the
+      same command endpoint every time).
+- [ ] **Step 8 - Alerts** (derived from bus events).
+- [ ] **Step 9 - Tests**: allocator/account-isolation unit tests (already
+      substantially covered in Steps 1-2's own test suites - revisit for
+      completeness), a hard-limit-rejection integration test hitting the
+      real HTTP endpoint, a secret-exposure grep test over serialized
+      dashboard payloads, and a live-data one-bus-round-trip test.
+
+## Running what exists so far
+
+```
+cd rust && cargo build --workspace && cargo test --workspace
+cargo run -p spreadforge-dashboard-bridge --bin dashboard-bridge
+# -> binds 127.0.0.1:8100 by default (DASHBOARD_BRIDGE_BIND_ADDR)
+curl -s localhost:8100/health
+curl -s -X POST localhost:8100/command -H 'content-type: application/json' \
+  -d '{"actor":"you","command":{"type":"Start"}}'
+```
+
+## Known gaps / honest limitations to revisit
+
+- `EmergencyHedge`/`EmergencyUnwind`/`Cancel` commands are accepted,
+  logged, and published as bus signals, but there is no running
+  orchestration loop yet (the base project's `bin/hotpath` never wired
+  feed->arb->execution->risk->recon into a live loop - that was explicitly
+  out of scope for the base build's Phase 10). These commands can't
+  actually act on a live trade until that orchestrator exists. Documented
+  in `command.rs`, not silently faked.
+- Dashboard command audit currently only reaches `tracing` logs, not the
+  `dashboard_commands` Postgres table the migration already defines -
+  needs a DB pool wired into `BridgeState` before Step 4 is fully done.
+- Fill events (with price/size) are documented as the *caller's*
+  responsibility to publish at the point it observes an
+  `OrderOutcome::Filled`, since `execution::Event::Leg1Filled/Leg2Filled`
+  carry no fill details by design - there's no code path yet that
+  actually does this (same orchestrator gap as above).

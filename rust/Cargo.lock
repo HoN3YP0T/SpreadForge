@@ -2136,7 +2136,14 @@ dependencies = [
 name = "spreadforge-dashboard-bridge"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "axum",
+ "chrono",
+ "clap",
+ "futures-util",
+ "reqwest",
+ "rust_decimal",
+ "rust_decimal_macros",
  "serde",
  "serde_json",
  "spreadforge-accounts",
@@ -2146,6 +2153,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]
