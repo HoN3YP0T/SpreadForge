@@ -65,6 +65,27 @@ sql/migrations/  Postgres schema (opportunities, orders, fills, P&L, latency)
       Scope note: only the order-book-executable "buy every leg" direction
       is implemented; the on-chain mint-and-sell direction is out of scope.
       16 new tests (46 total in the workspace).
+- [x] **Phase 5** — Rust execution state machine (`execution/`):
+      `state.rs` is a pure `(State, Event) -> Result<State, TransitionError>`
+      table implementing FOUND → VALIDATE → APPROVE → LEG1 → LEG2 → HEDGED →
+      COMPLETE, plus a tested path for every failure mode - reject (safe,
+      zero exposure), Leg1/Leg2 timeout, Leg1/Leg2 partial fill (Leg2 partial
+      supports a top-up retry before falling back to unwind), disappearing
+      liquidity before Leg2, and a kill switch/forced unwind that's legal
+      from any non-terminal state and routes to `Cancelled` (no exposure) or
+      `UnwindInProgress` (exposure exists) accordingly. Every recovery path
+      funnels through `UnwindInProgress` -> `Unwound` or `UnwindFailed`
+      (residual exposure, must escalate to Phase 6's kill switch - never a
+      silent terminal state). `machine.rs` wraps the pure table with an
+      append-only transition history and `tracing`-logged latency at every
+      stage (feed/detection/risk-check/submit/ack/fill,
+      `latency.rs`). `gateway.rs` defines the `OrderGateway` seam and a
+      `PaperGateway` that simulates fills against the real book (VWAP-walked,
+      GTC/FOK/FAK-aware) with no network exposure, for PAPER mode and
+      testing. A live signed-order gateway is intentionally not built yet -
+      it needs an EIP-712/secp256k1 signing dependency this project hasn't
+      been asked to add; flagged for a dependency decision before Phase 10's
+      SHADOW/LIVE wiring. 30 new tests (76 total in the workspace).
 - [ ] Phase 5 — Rust execution state machine
 - [ ] Phase 6 — Rust risk module
 - [ ] Phase 7 — Reconciliation
