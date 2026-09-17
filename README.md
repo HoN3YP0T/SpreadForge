@@ -42,7 +42,16 @@ sql/migrations/  Postgres schema (opportunities, orders, fills, P&L, latency)
       `VERIFIED_EQUIVALENT`/`VERIFIED_CONDITIONAL` human-curated only, text
       similarity never auto-validates) + versioned config writer. See
       `docs/polymarket-api-notes.md` for verified vs. unverified API details.
-- [ ] Phase 3 — Rust book state + feed
+- [x] **Phase 3** — Rust book state (`book/`: `BTreeMap`-backed levels,
+      depth-walked VWAP cost, never midpoint) + feed (`feed/`: WS wire
+      parsing, REST snapshot bootstrap/resync, exponential backoff with
+      jitter). Polymarket's WS feed exposes no exchange sequence number, so
+      gap handling is REST-resync-on-{initial-connect, reconnect,
+      unknown-token, staleness-timeout} rather than sequence-number replay
+      - see `docs/polymarket-api-notes.md`. Parsing/book-state/backoff logic
+      is unit tested (23 new tests); the live WS connect/reconnect loop was
+      not exercised against production in this session - see Phase 11 for
+      the planned replay-capture test.
 - [ ] Phase 4 — Rust arb detection
 - [ ] Phase 5 — Rust execution state machine
 - [ ] Phase 6 — Rust risk module

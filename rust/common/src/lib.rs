@@ -40,6 +40,8 @@ pub enum SpreadForgeError {
     SequenceGap { expected: u64, got: u64 },
     #[error("stale book: no update in {0:?}")]
     StaleBook(std::time::Duration),
+    #[error("feed I/O error: {0}")]
+    FeedIo(String),
     #[error("risk check failed: {0}")]
     RiskRejected(String),
     #[error("kill switch tripped: {0}")]

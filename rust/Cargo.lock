@@ -1902,7 +1902,9 @@ dependencies = [
 name = "spreadforge-book"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "rust_decimal",
+ "rust_decimal_macros",
  "serde",
  "spreadforge-common",
  "tracing",
@@ -1940,9 +1942,12 @@ dependencies = [
 name = "spreadforge-feed"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "futures-util",
  "rand 0.8.8",
  "reqwest",
+ "rust_decimal",
+ "rust_decimal_macros",
  "serde",
  "serde_json",
  "spreadforge-book",
