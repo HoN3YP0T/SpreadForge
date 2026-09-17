@@ -215,7 +215,10 @@ publish every book update, opportunity, risk check, and trade step onto
 the live event bus the moment something actually produces them.
 
 If you want this built, it's a genuinely large, well-scoped next step —
-worth its own conversation rather than a quick add-on.
+worth its own conversation rather than a quick add-on. For the full
+step-by-step version of this plan (exact functions to call, in what
+order, plus every other feature explained in detail), see
+`docs/complete-guide.md`.
 
 ---
 
@@ -385,6 +388,11 @@ docs/             → detailed build history and design notes
 
 ## Where to read more
 
+- **`docs/complete-guide.md`** — the comprehensive guide: every feature
+  explained simply, a full worked example of a trade start to finish,
+  and the complete step-by-step plan for wiring this up to actually scan
+  the market and trade (what to build, in what order, and what's needed
+  for each mode)
 - `docs/phase-build-log.md` — the detailed, phase-by-phase build log for
   the trading-engine pieces (Rust hot path + Python cold path)
 - `docs/dashboard-extension-plan.md` — the full, detailed build log for
