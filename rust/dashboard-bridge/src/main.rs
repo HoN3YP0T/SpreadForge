@@ -33,6 +33,13 @@ struct Cli {
 
     #[arg(long, default_value_t = false)]
     confirm_live: bool,
+
+    /// Optional: enables best-effort `dashboard_commands` audit
+    /// persistence (audit.rs). The bridge is fully functional without
+    /// this - every command still applies atomically and is still
+    /// `tracing`-logged either way.
+    #[arg(long, env = "DATABASE_URL")]
+    database_url: Option<String>,
 }
 
 fn default_ceilings() -> RiskLimits {
@@ -104,11 +111,29 @@ async fn main() -> anyhow::Result<()> {
         max_participation_pct: Decimal::from(75),
     };
 
-    let state = Arc::new(BridgeState::new(
-        EventBus::default(),
-        ceilings,
-        live_mode_unlocked,
-    ));
+    let mut state = BridgeState::new(EventBus::default(), ceilings, live_mode_unlocked);
+    match &cli.database_url {
+        Some(url) => {
+            // connect_lazy never blocks startup or fails here on a
+            // momentarily-down Postgres - the first audit write after it
+            // recovers just succeeds normally; every write until then is
+            // logged and swallowed by audit.rs, never surfaced to a
+            // dashboard command's caller.
+            match sqlx::postgres::PgPoolOptions::new().connect_lazy(url) {
+                Ok(pool) => {
+                    tracing::info!("dashboard command audit will persist to Postgres");
+                    state = state.with_audit_pool(pool);
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "invalid DATABASE_URL - dashboard command audit will only reach tracing logs");
+                }
+            }
+        }
+        None => {
+            tracing::warn!("no DATABASE_URL configured - dashboard command audit will only reach tracing logs");
+        }
+    }
+    let state = Arc::new(state);
     let app = server::build_router(state);
 
     tracing::info!(%addr, live_mode_unlocked, "dashboard-bridge listening");

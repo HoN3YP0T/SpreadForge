@@ -74,6 +74,66 @@ pub enum DashboardCommand {
     StrategySetThresholds(StrategyThresholds),
 }
 
+impl DashboardCommand {
+    /// Stable name for audit rows (`dashboard_commands.command_type`) -
+    /// kept separate from `serde`'s `"type"` tag so a wire-format rename
+    /// doesn't silently change what's already been written to Postgres.
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            DashboardCommand::Start => "Start",
+            DashboardCommand::Pause => "Pause",
+            DashboardCommand::StopNew => "StopNew",
+            DashboardCommand::Cancel { .. } => "Cancel",
+            DashboardCommand::EmergencyHedge { .. } => "EmergencyHedge",
+            DashboardCommand::EmergencyUnwind { .. } => "EmergencyUnwind",
+            DashboardCommand::GlobalKillSwitch { .. } => "GlobalKillSwitch",
+            DashboardCommand::GlobalKillSwitchReset { .. } => "GlobalKillSwitchReset",
+            DashboardCommand::AccountCreate { .. } => "AccountCreate",
+            DashboardCommand::AccountEnable { .. } => "AccountEnable",
+            DashboardCommand::AccountDisable { .. } => "AccountDisable",
+            DashboardCommand::AccountSetMode { .. } => "AccountSetMode",
+            DashboardCommand::AccountSetLimits { .. } => "AccountSetLimits",
+            DashboardCommand::AccountKillSwitchReset { .. } => "AccountKillSwitchReset",
+            DashboardCommand::AllocateCapitalManual { .. } => "AllocateCapitalManual",
+            DashboardCommand::AllocateCapitalAutomatic { .. } => "AllocateCapitalAutomatic",
+            DashboardCommand::StrategySetThresholds(_) => "StrategySetThresholds",
+        }
+    }
+
+    /// True for commands that can change an `Account`'s `label`/`mode`/
+    /// `enabled`/`capital_allocation` - the fields `audit.rs::
+    /// mirror_accounts` writes through to Postgres. Deliberately narrower
+    /// than "touches the registry at all": `AccountSetLimits` and
+    /// `AccountKillSwitchReset` mutate `AccountContext` too, but neither
+    /// touches a field the `accounts` table has a column for.
+    pub fn mutates_account_registry(&self) -> bool {
+        matches!(
+            self,
+            DashboardCommand::AccountCreate { .. }
+                | DashboardCommand::AccountEnable { .. }
+                | DashboardCommand::AccountDisable { .. }
+                | DashboardCommand::AccountSetMode { .. }
+                | DashboardCommand::AllocateCapitalManual { .. }
+                | DashboardCommand::AllocateCapitalAutomatic { .. }
+        )
+    }
+
+    /// The `account_id` this command names, if any - *not* proof that
+    /// account exists. The audit writer only trusts this once paired with
+    /// an accepted outcome (see `server.rs::audit_account_id`), since a
+    /// rejected "account not found" command still names an id here.
+    pub fn named_account_id(&self) -> Option<AccountId> {
+        match self {
+            DashboardCommand::AccountEnable { account_id }
+            | DashboardCommand::AccountDisable { account_id }
+            | DashboardCommand::AccountSetMode { account_id, .. }
+            | DashboardCommand::AccountSetLimits { account_id, .. }
+            | DashboardCommand::AccountKillSwitchReset { account_id, .. } => Some(*account_id),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct CommandOutcome {
     pub accepted: bool,
@@ -463,6 +523,67 @@ mod tests {
     use rust_decimal_macros::dec;
     use spreadforge_common::Size;
     use spreadforge_events::EventBus;
+
+    #[test]
+    fn type_name_covers_every_variant_with_a_distinct_name() {
+        let id = AccountId::new_v4();
+        let commands = [
+            DashboardCommand::Start,
+            DashboardCommand::Pause,
+            DashboardCommand::StopNew,
+            DashboardCommand::Cancel { trade_id: None },
+            DashboardCommand::EmergencyHedge {
+                trade_id: uuid::Uuid::new_v4(),
+            },
+            DashboardCommand::EmergencyUnwind {
+                trade_id: uuid::Uuid::new_v4(),
+            },
+            DashboardCommand::GlobalKillSwitch { reason: "x".into() },
+            DashboardCommand::GlobalKillSwitchReset { reason: "x".into() },
+            DashboardCommand::AccountCreate {
+                label: "l".into(),
+                mode: AccountMode::Paper,
+                capital_allocation: dec!(1),
+            },
+            DashboardCommand::AccountEnable { account_id: id },
+            DashboardCommand::AccountDisable { account_id: id },
+            DashboardCommand::AccountSetMode {
+                account_id: id,
+                mode: AccountMode::Paper,
+            },
+            DashboardCommand::AccountKillSwitchReset {
+                account_id: id,
+                reason: "x".into(),
+            },
+            DashboardCommand::AllocateCapitalManual {
+                total_capital: dec!(1),
+                allocations: HashMap::new(),
+            },
+            DashboardCommand::AllocateCapitalAutomatic {
+                total_capital: dec!(1),
+            },
+        ];
+        let names: std::collections::HashSet<&str> = commands.iter().map(|c| c.type_name()).collect();
+        assert_eq!(names.len(), commands.len(), "every variant must have a distinct type_name");
+    }
+
+    #[test]
+    fn named_account_id_is_only_present_for_account_scoped_commands() {
+        let id = AccountId::new_v4();
+        assert_eq!(DashboardCommand::Start.named_account_id(), None);
+        assert_eq!(
+            DashboardCommand::AccountEnable { account_id: id }.named_account_id(),
+            Some(id)
+        );
+        assert_eq!(
+            DashboardCommand::AccountKillSwitchReset {
+                account_id: id,
+                reason: "x".into()
+            }
+            .named_account_id(),
+            Some(id)
+        );
+    }
 
     fn ceilings() -> PlatformCeilings {
         PlatformCeilings {

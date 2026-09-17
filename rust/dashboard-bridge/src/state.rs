@@ -65,6 +65,13 @@ pub struct BridgeState {
     pub strategy_thresholds: Mutex<StrategyThresholds>,
     pub live_mode_unlocked: bool,
     command_version: AtomicU64,
+    /// Best-effort audit sink for `dashboard_commands` (and a minimal
+    /// mirror of mutated `accounts` rows, needed for that table's foreign
+    /// key). `None` means "no DATABASE_URL configured" - the bridge is
+    /// fully functional either way; every command still applies
+    /// atomically and is still `tracing`-logged regardless of whether
+    /// this is set. See `server.rs::write_audit_row`.
+    pub audit_pool: Option<sqlx::PgPool>,
 }
 
 impl BridgeState {
@@ -77,7 +84,13 @@ impl BridgeState {
             strategy_thresholds: Mutex::new(StrategyThresholds::default()),
             live_mode_unlocked,
             command_version: AtomicU64::new(0),
+            audit_pool: None,
         }
+    }
+
+    pub fn with_audit_pool(mut self, pool: sqlx::PgPool) -> Self {
+        self.audit_pool = Some(pool);
+        self
     }
 
     pub fn next_command_version(&self) -> u64 {

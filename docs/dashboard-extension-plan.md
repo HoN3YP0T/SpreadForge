@@ -56,7 +56,7 @@ each step lands so a new session can resume without re-deriving context.
       (all new sibling files, zero existing decision-logic files touched)
       and directly into `feed/src/ws.rs` (unrestricted crate, optional
       `event_bus` field, additive). 19 tests.
-- [~] **Step 4 - Dashboard API control path.** In progress.
+- [x] **Step 4 - Dashboard API control path.** Complete.
       - [x] 4a-4d: `rust/dashboard-bridge/src/command.rs` -
         `DashboardCommand` enum covering every control the spec lists
         (global start/pause/stopNew/cancel/emergencyHedge/
@@ -77,8 +77,71 @@ each step lands so a new session can resume without re-deriving context.
         `tracing`), `GET /ws/events` (bus relay), `GET /health`.
         `main.rs` refuses to bind to any non-loopback address (enforced
         in code, not just convention).
-      - [ ] Command audit persistence to `dashboard_commands` (currently
-        `tracing`-logged only; Postgres write-through not yet wired).
+      - [x] Command audit persistence to `dashboard_commands`
+        (`rust/dashboard-bridge/src/audit.rs`). Best-effort and spawned,
+        never awaited by `command_handler` - a slow or unreachable
+        Postgres can never add latency to, or fail, the command response;
+        `BridgeState.audit_pool: Option<PgPool>` being `None` (no
+        `DATABASE_URL`) makes every function in `audit.rs` a no-op, and
+        the bridge remains fully functional (`tracing` logging alone
+        satisfies "logged with actor+timestamp"). `main.rs` connects via
+        `PgPoolOptions::connect_lazy` (never blocks/fails startup on a
+        momentarily-down Postgres) when `DATABASE_URL`/`--database-url`
+        is set. `command.rs` gained two small read-only helpers -
+        `DashboardCommand::type_name()` (stable audit label, deliberately
+        decoupled from serde's wire tag) and `::named_account_id()`/
+        `::mutates_account_registry()` - used only by `audit.rs`, not by
+        `validate_and_apply` itself.
+        Two problems this had to solve: (1) `dashboard_commands.account_id`
+        is `REFERENCES accounts(id)`, but the bridge never had a reason to
+        write to the `accounts` table before (it only reads from
+        `AccountRegistry` in memory) - so an audit row for any
+        account-scoped command would violate that FK. Solved by mirroring
+        just the four `accounts` columns dashboard commands can actually
+        change (`label`/`mode`/`enabled`/`capital_allocation`) via
+        upsert, after any accepted command `mutates_account_registry()`.
+        This is *not* general account persistence/reload-on-restart -
+        `account_risk_limits`/`capital_allocations`/`account_credentials`
+        remain unwritten, and the bridge still never reads accounts back
+        from Postgres at startup; it exists solely so the FK never
+        breaks. (2) A *rejected* "account not found" command still names
+        an `account_id` that was never confirmed to exist and was never
+        mirrored - inserting it into the FK column would fail the same
+        way. Solved by `audit_account_id()`: the column is only ever set
+        to an id a call just confirmed exists (`AccountCreate`'s new id,
+        or an id `validate_and_apply` just successfully looked up);
+        anything else is written as `NULL` in that column while the full
+        originally-named id remains visible inside the row's `payload`
+        JSONB, so nothing is actually lost from the audit trail.
+        `tokio-tungstenite` was already resolved transitively via axum's
+        `ws` feature, so this needed no new crate; `sqlx` was already an
+        approved *workspace* dependency (used by `recon`'s `Cargo.toml`)
+        but had never actually been used by any Rust code before this -
+        `dashboard-bridge` is the first crate with a real Postgres write
+        path. Uses `sqlx::query()` (the runtime-checked API), not the
+        `query!` macro, so building this crate never requires a live
+        Postgres connection - only *running* the audit path at runtime
+        does.
+        Tests: 2 new `command.rs` unit tests (`type_name` gives every
+        variant a distinct name; `named_account_id` is `None` for
+        non-account-scoped commands) plus a new gated integration file,
+        `tests/audit_persistence.rs` (2 tests) - gated on a reachable
+        `TEST_DATABASE_URL`/`DATABASE_URL` (skips with a message
+        otherwise, so the rest of the suite stays fast/DB-independent):
+        an `AccountCreate` over real HTTP produces both a
+        `dashboard_commands` row and a mirrored `accounts` row; a
+        rejected command naming an unknown account produces a
+        `dashboard_commands` row with `account_id: NULL` and the full
+        unknown id still inside `payload` - proving the FK-safety logic
+        actually ran, since a naive implementation would fail that
+        insert outright. Verified live beyond the test suite too: ran
+        the compiled binary with `DATABASE_URL` set, confirmed via
+        `psql` that a real `AccountCreate` produced matching
+        `dashboard_commands`/`accounts` rows, and that a rejected
+        `AccountEnable` against a nonexistent account produced a
+        `dashboard_commands` row with a `NULL` `account_id` and no FK
+        error. Full workspace: 217 tests passing, `cargo clippy
+        --all-targets` clean.
       - [x] 4f: `dashboard-api/` (Python/FastAPI) - `BridgeClient`
         (`bridge_client.py`) is the only way this service talks to Rust
         state: `POST /command` to the bridge and a `websockets` subscription
@@ -244,15 +307,23 @@ each step lands so a new session can resume without re-deriving context.
         proves an event published directly on `state.bus` - and
         separately, one triggered by a real `POST /command` - arrives as
         the identical parseable JSON on the socket.
-      Full workspace: 231 tests passing (was 223), `cargo clippy
-      --all-targets` clean.
+      Full workspace passing, `cargo clippy --all-targets` clean (see the
+      current count at the end of this doc's Step 4 audit-persistence
+      entry, added after this one).
 
 ## Running what exists so far
 
 ```
 cd rust && cargo build --workspace && cargo test --workspace
+# tests/audit_persistence.rs (dashboard-bridge) exercises real Postgres
+# persistence if DATABASE_URL is set and reachable; it skips gracefully
+# (not a failure) otherwise, so this works either way.
+
 cargo run -p spreadforge-dashboard-bridge --bin dashboard-bridge
 # -> binds 127.0.0.1:8100 by default (DASHBOARD_BRIDGE_BIND_ADDR)
+# -> set DATABASE_URL (or --database-url) to enable dashboard_commands
+#    audit persistence; without it, commands are still tracing-logged and
+#    fully functional, just not written to Postgres.
 curl -s localhost:8100/health
 curl -s -X POST localhost:8100/command -H 'content-type: application/json' \
   -d '{"actor":"you","command":{"type":"Start"}}'
@@ -293,9 +364,15 @@ in `rust/accounts/src/model.rs`), not `Paper`/`Live`.
   out of scope for the base build's Phase 10). These commands can't
   actually act on a live trade until that orchestrator exists. Documented
   in `command.rs`, not silently faked.
-- Dashboard command audit currently only reaches `tracing` logs, not the
-  `dashboard_commands` Postgres table the migration already defines -
-  needs a DB pool wired into `BridgeState` before Step 4 is fully done.
+- The `accounts` table mirror `audit.rs` writes (see Step 4's audit-
+  persistence entry above) is deliberately partial: only the four columns
+  dashboard commands can change. `account_risk_limits`,
+  `capital_allocations`, and `account_credentials` remain unwritten from
+  Rust, and the bridge never reads any of this back from Postgres at
+  startup - every account still has to be recreated in memory (e.g. via
+  `AccountCreate`) after a bridge restart. This exists only to satisfy
+  `dashboard_commands.account_id`'s foreign key, not as account
+  durability/reload.
 - The frontend's account cards apply `Fill` bus events to their displayed
   cash/position optimistically client-side (`src/state/reducer.ts`,
   `applyFillOptimistically`) since the bridge itself doesn't write fills

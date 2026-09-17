@@ -2150,6 +2150,7 @@ dependencies = [
  "spreadforge-common",
  "spreadforge-events",
  "spreadforge-risk",
+ "sqlx",
  "tokio",
  "tokio-tungstenite",
  "tracing",

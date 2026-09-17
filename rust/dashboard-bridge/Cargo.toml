@@ -29,6 +29,7 @@ tracing-subscriber.workspace = true
 clap.workspace = true
 futures-util.workspace = true
 anyhow.workspace = true
+sqlx.workspace = true
 
 [dev-dependencies]
 rust_decimal_macros.workspace = true

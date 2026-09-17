@@ -2,6 +2,7 @@
 //! path) and `GET /ws/events` (the bus relay). Both are thin - all real
 //! logic lives in `command.rs` and `spreadforge_events`.
 
+use crate::audit::spawn_audit_write;
 use crate::command::{validate_and_apply, CommandOutcome, DashboardCommand};
 use crate::snapshot::{build_snapshot, StateSnapshot};
 use crate::state::BridgeState;
@@ -47,6 +48,16 @@ async fn command_handler(
         accepted = outcome.accepted,
         reason = ?outcome.reason,
         "dashboard command"
+    );
+
+    // Spawned, never awaited: a slow or unreachable Postgres can never add
+    // latency to, or fail, the command response below.
+    spawn_audit_write(
+        state.clone(),
+        request.command.clone(),
+        outcome.clone(),
+        command_version,
+        request.actor.clone(),
     );
 
     Json(CommandResponse {

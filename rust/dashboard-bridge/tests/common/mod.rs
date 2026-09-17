@@ -1,3 +1,5 @@
+#![allow(dead_code)] // each test binary in this directory only uses a subset of these helpers
+
 //! Shared helper for the black-box integration tests in this directory:
 //! spins up the real axum server (`server::build_router`) bound to an
 //! ephemeral loopback port, exactly as `main.rs` does, so these tests
@@ -39,11 +41,20 @@ pub async fn spawn_server() -> (SocketAddr, Arc<BridgeState>) {
 }
 
 pub async fn spawn_server_with(live_mode_unlocked: bool) -> (SocketAddr, Arc<BridgeState>) {
-    let state = Arc::new(BridgeState::new(
-        EventBus::default(),
-        test_ceilings(),
-        live_mode_unlocked,
-    ));
+    let state = BridgeState::new(EventBus::default(), test_ceilings(), live_mode_unlocked);
+    spawn(state).await
+}
+
+/// Same as `spawn_server`, but with `state.audit_pool` set - for the
+/// dashboard_commands persistence tests, which are the only ones that need
+/// a real Postgres.
+pub async fn spawn_server_with_audit_pool(pool: sqlx::PgPool) -> (SocketAddr, Arc<BridgeState>) {
+    let state = BridgeState::new(EventBus::default(), test_ceilings(), false).with_audit_pool(pool);
+    spawn(state).await
+}
+
+async fn spawn(state: BridgeState) -> (SocketAddr, Arc<BridgeState>) {
+    let state = Arc::new(state);
     let app = server::build_router(state.clone());
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -1,10 +1,12 @@
 //! dashboard-bridge: localhost-only Rust service that is the sole gateway
 //! between the hot path's in-process event bus / account state and
-//! everything outside it (dashboard-api, and eventually a Postgres
-//! writer). Exposes a WebSocket event relay and the one validated,
-//! atomic command-application path (`command::validate_and_apply`) - no
-//! other route or function in this crate mutates account state.
+//! everything outside it (dashboard-api, and the best-effort Postgres
+//! audit writer in `audit.rs`). Exposes a WebSocket event relay and the
+//! one validated, atomic command-application path
+//! (`command::validate_and_apply`) - no other route or function in this
+//! crate mutates account state.
 
+pub mod audit;
 pub mod command;
 pub mod server;
 pub mod snapshot;
