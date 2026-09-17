@@ -156,7 +156,23 @@ sql/migrations/  Postgres schema (opportunities, orders, fills, P&L, latency)
       exposure-limited, already-at-limit -> zero, negative/zero inputs ->
       zero not negative). 10 new tests (127 Rust tests total; 187 across
       the whole workspace with Python's 60).
-- [ ] Phase 10 — Modes + LIVE gating
+- [x] **Phase 10** — Modes + LIVE gating: `common::Mode` (Phase 1) plus
+      `risk/src/live_gate.rs::gate_startup` - the single gate every startup
+      path goes through. Non-LIVE modes are always ungated (they never
+      place real orders). LIVE requires both `--confirm-live` AND a
+      `SignedRiskLimits` file whose HMAC-SHA256 signature (over the
+      canonical JSON of `RiskLimits`, keyed by an operator-held signing key
+      that's never embedded in the file itself) verifies - each requirement
+      is independently necessary (flag-only, file-only, wrong-key, and
+      tampered-file cases all have their own tests). Wired into
+      `bin/hotpath`'s actual CLI (`clap`, `--mode`/`--confirm-live`/
+      `--risk-limits-file`, `SPREADFORGE_RISK_SIGNING_KEY` env var) and
+      manually verified end-to-end by running the real binary: discovery
+      mode starts with no flags; LIVE refuses with no flag, refuses with
+      the flag but no file, refuses with a wrong signing key, refuses with
+      a tampered (re-signed-looking but altered) file, and starts only
+      with a validly signed file + the flag together. 8 new tests (135
+      Rust tests total; 195 across the whole workspace).
 - [ ] Phase 11 — Full test suite (integration, replay, fault-injection, kill-switch)
 
 ## Running
