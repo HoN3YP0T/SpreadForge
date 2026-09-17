@@ -1936,6 +1936,7 @@ dependencies = [
  "spreadforge-arb",
  "spreadforge-book",
  "spreadforge-common",
+ "spreadforge-recon",
  "spreadforge-risk",
  "thiserror 2.0.20",
  "tokio",

@@ -19,7 +19,7 @@ use crate::convert;
 use crate::rest::RestSnapshotClient;
 use crate::wire::MarketEvent;
 use futures_util::{SinkExt, StreamExt};
-use rand::thread_rng;
+use rand::{rngs::StdRng, SeedableRng};
 use spreadforge_book::BookStore;
 use spreadforge_common::{FeedTimestamp, TokenId};
 use std::sync::Arc;
@@ -93,7 +93,11 @@ impl FeedEngine {
         self.spawn_staleness_watchdog(token_ids.clone());
 
         let mut attempt: u32 = 0;
-        let mut rng = thread_rng();
+        // StdRng, not ThreadRng: ThreadRng is !Send (thread-local Rc
+        // internally), and this rng is held across .await points in the
+        // loop below, so the whole `run` future must be Send for callers
+        // that tokio::spawn it onto a multi-threaded runtime.
+        let mut rng = StdRng::from_entropy();
         loop {
             match self.connect_and_stream(&token_ids, &event_tx).await {
                 Ok(()) => {
@@ -331,7 +335,7 @@ pub fn parse_message_envelope(text: &str) -> Vec<MarketEvent> {
     }
 }
 
-fn apply_book_event(
+pub fn apply_book_event(
     store: &mut BookStore,
     b: &crate::wire::BookEvent,
     received_at: FeedTimestamp,
@@ -365,7 +369,7 @@ fn apply_book_event(
     Ok(())
 }
 
-fn apply_snapshot_summary(
+pub fn apply_snapshot_summary(
     store: &mut BookStore,
     summary: &crate::wire::OrderBookSummary,
     received_at: FeedTimestamp,

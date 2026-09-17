@@ -1,0 +1,70 @@
+[
+  {
+    "type": "book",
+    "market": "0xcondition_yes_no",
+    "asset_id": "111100",
+    "bids": [
+      { "price": "0.40", "size": "50" },
+      { "price": "0.39", "size": "100" }
+    ],
+    "asks": [
+      { "price": "0.45", "size": "40" },
+      { "price": "0.46", "size": "80" }
+    ],
+    "hash": "hash-yes-v1",
+    "timestamp": "1700000000",
+    "min_order_size": "1",
+    "tick_size": "0.01",
+    "neg_risk": false
+  },
+  {
+    "type": "book",
+    "market": "0xcondition_yes_no",
+    "asset_id": "111101",
+    "bids": [
+      { "price": "0.48", "size": "60" }
+    ],
+    "asks": [
+      { "price": "0.50", "size": "50" },
+      { "price": "0.52", "size": "90" }
+    ],
+    "hash": "hash-no-v1",
+    "timestamp": "1700000000",
+    "min_order_size": "1",
+    "tick_size": "0.01",
+    "neg_risk": false
+  },
+  {
+    "type": "price_change",
+    "priceChanges": [
+      { "tokenId": "111100", "price": "0.45", "size": "0", "side": "SELL", "hash": "hash-yes-v2" }
+    ]
+  },
+  {
+    "type": "price_change",
+    "priceChanges": [
+      { "tokenId": "111100", "price": "0.44", "size": "60", "side": "SELL", "hash": "hash-yes-v3" }
+    ]
+  },
+  {
+    "type": "last_trade_price",
+    "asset_id": "111100",
+    "price": "0.44",
+    "size": "10",
+    "feeRateBps": 700,
+    "side": "BUY",
+    "timestamp": "1700000010"
+  },
+  {
+    "type": "tick_size_change",
+    "asset_id": "111100",
+    "old_tick_size": "0.01",
+    "new_tick_size": "0.001"
+  },
+  {
+    "type": "price_change",
+    "priceChanges": [
+      { "tokenId": "999999", "price": "0.30", "size": "10", "side": "BUY", "hash": "hash-unknown" }
+    ]
+  }
+]

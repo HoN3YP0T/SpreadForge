@@ -173,7 +173,42 @@ sql/migrations/  Postgres schema (opportunities, orders, fills, P&L, latency)
       a tampered (re-signed-looking but altered) file, and starts only
       with a validly signed file + the flag together. 8 new tests (135
       Rust tests total; 195 across the whole workspace).
-- [ ] Phase 11 — Full test suite (integration, replay, fault-injection, kill-switch)
+- [x] **Phase 11** — Full test suite, on top of the ~170 module-level unit
+      tests accumulated through Phases 1-10:
+      - **Integration** (`execution/tests/integration.rs`, 4 tests): risk
+        gate -> state machine -> `PaperGateway` -> risk bookkeeping wired
+        together for a full paired-execution happy path, a reject that
+        never touches the gateway, a disappearing-liquidity unwind, and a
+        reconciliation mismatch that trips the kill switch and blocks new
+        LEG1 entries until an explicit reset.
+      - **Replay** (`feed/tests/replay_capture.rs`): replays a
+        recorded-format capture fixture through the real
+        parse -> convert -> `apply_book_event` pipeline (not a
+        reimplementation) and asserts reconstructed book state, including
+        a price_change for a never-snapshotted token surfacing as the
+        gap-requiring-resync case. Explicitly documented as a synthetic
+        fixture (no live Polymarket connection was made), not an actual
+        recording.
+      - **Fault injection**: dropped connection
+        (`feed/tests/dropped_connection.rs`) runs `FeedEngine` against a
+        real local WebSocket server that accepts-then-immediately-closes
+        repeatedly, proving the reconnect-with-backoff loop actually
+        recovers - this test caught and fixed a real bug (`ThreadRng` held
+        across `.await` points made `FeedEngine::run`'s future `!Send`,
+        which would have broken `tokio::spawn`ing it on a multi-threaded
+        runtime in the real binary). Sequence gap is covered by the replay
+        test above plus `BookStore`'s `UnknownToken` unit tests. Partial
+        fill, reject, and reconciliation mismatch are each covered by both
+        dedicated unit tests and the integration tests above.
+      - **Kill switch**: all 5 documented triggers (stale book, sequence
+        desync, API failure, reconciliation mismatch, abnormal latency)
+        have dedicated trigger-scope tests in `risk/src/kill_switch.rs`,
+        plus the reconciliation-mismatch integration test ties a real
+        trigger through to blocking LEG1 entries and requiring an explicit
+        reset.
+      - 10 new Rust tests. **198 tests total across the workspace** (138
+        Rust + 60 Python), `cargo fmt --check` and
+        `cargo clippy --workspace --all-targets` both clean.
 
 ## Running
 

@@ -9,4 +9,7 @@ pub mod wire;
 pub mod ws;
 
 pub use rest::RestSnapshotClient;
-pub use ws::{FeedEngine, FeedEngineConfig, FeedEvent, FeedEventKind};
+pub use ws::{
+    apply_book_event, apply_snapshot_summary, parse_message_envelope, FeedEngine, FeedEngineConfig,
+    FeedEvent, FeedEventKind,
+};
