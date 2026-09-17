@@ -1,0 +1,32 @@
+[project]
+name = "spreadforge"
+version = "0.1.0"
+description = "Polymarket CLOB spread-arbitrage cold path: discovery, validation, backtesting, analytics, and adaptive parameter tuning."
+requires-python = ">=3.11"
+dependencies = [
+    "httpx>=0.27",
+    "pydantic>=2.7",
+    "SQLAlchemy>=2.0",
+    "psycopg2-binary>=2.9",
+    "pandas>=2.2",
+    "numpy>=1.26",
+    "python-dotenv>=1.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.23",
+    "respx>=0.21",
+]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["spreadforge*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"

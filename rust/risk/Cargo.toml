@@ -1,0 +1,12 @@
+[package]
+name = "spreadforge-risk"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+spreadforge-common.workspace = true
+serde.workspace = true
+rust_decimal.workspace = true
+tracing.workspace = true
+chrono.workspace = true

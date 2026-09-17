@@ -1,0 +1,75 @@
+# SpreadForge
+
+Polymarket CLOB spread-arbitrage system: a Rust hot path (feed, book state, arb
+math, execution, risk) and a Python cold path (discovery, relationship
+validation, backtesting, analytics, adaptive parameter tuning). The two
+runtimes only ever communicate through versioned parameter files/config and a
+shared Postgres instance — never a live RPC call from the hot path.
+
+## Layout
+
+```
+rust/
+  common/       shared types (ids, Price/Size, Side, Mode) — RAM-only
+  feed/         WS client + REST snapshot bootstrap, sequence validation, resync
+  book/         in-memory order book per token
+  arb/          relationship-aware arb detection, VWAP depth-walked pricing
+  execution/    FOUND->VALIDATE->APPROVE->LEG1->LEG2->HEDGED->COMPLETE state machine
+  risk/         hard pre-trade checks + multi-level kill switch
+  recon/        REST reconciliation against exchange-reported state
+  bin/hotpath/  binary wiring the above together
+
+python/
+  spreadforge/
+    discovery/    pull Polymarket markets
+    validation/   relationship classification + resolution-rule verification
+    backtest/     replay against recorded book data
+    analytics/    net edge, fill rates, slippage, P&L, latency, throughput
+    optimizer/    adaptive parameter tuning -> versioned parameter file
+    common/       env-var config shared by the above
+  tests/
+
+sql/migrations/  Postgres schema (opportunities, orders, fills, P&L, latency)
+```
+
+## Status
+
+- [x] **Phase 1** — repo scaffold: Rust workspace + Python package compile/import
+      and their placeholder tests pass. Config is env-var based
+      (`.env.example` has placeholder names only).
+- [ ] Phase 2 — Python discovery + relationship validation
+- [ ] Phase 3 — Rust book state + feed
+- [ ] Phase 4 — Rust arb detection
+- [ ] Phase 5 — Rust execution state machine
+- [ ] Phase 6 — Rust risk module
+- [ ] Phase 7 — Reconciliation
+- [ ] Phase 8 — Cold path Postgres + Python jobs
+- [ ] Phase 9 — Capital scaling pure function
+- [ ] Phase 10 — Modes + LIVE gating
+- [ ] Phase 11 — Full test suite (integration, replay, fault-injection, kill-switch)
+
+## Running
+
+Rust:
+```
+cd rust && cargo build --workspace && cargo test --workspace
+```
+
+Python:
+```
+cd python && python3 -m venv .venv && source .venv/bin/activate
+pip install -e ".[dev]"
+pytest -q
+```
+
+## Modes
+
+`DISCOVERY | MONITOR | PAPER | SHADOW | LIVE`, selected via `SPREADFORGE_MODE`.
+`LIVE` will refuse to start without both a `--confirm-live` CLI flag and a
+signed risk-limits file present (Phase 10).
+
+## Secrets
+
+All secrets are environment variables only. `.env.example` documents the
+required names with placeholder values; `.env` itself is gitignored and must
+never be committed.

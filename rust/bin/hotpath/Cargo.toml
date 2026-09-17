@@ -1,0 +1,23 @@
+[package]
+name = "hotpath"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "hotpath"
+path = "src/main.rs"
+
+[dependencies]
+spreadforge-common.workspace = true
+spreadforge-feed.workspace = true
+spreadforge-book.workspace = true
+spreadforge-arb.workspace = true
+spreadforge-execution.workspace = true
+spreadforge-risk.workspace = true
+spreadforge-recon.workspace = true
+tokio.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+anyhow.workspace = true

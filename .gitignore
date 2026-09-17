@@ -1,0 +1,20 @@
+# secrets
+.env
+*.pem
+*.key
+signed_risk_limits*.json
+
+# rust
+/rust/target/
+**/*.rs.bk
+
+# python
+python/.venv/
+python/**/__pycache__/
+python/**/*.egg-info/
+python/.pytest_cache/
+*.pyc
+
+# misc
+.DS_Store
+*.log
