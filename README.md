@@ -52,7 +52,19 @@ sql/migrations/  Postgres schema (opportunities, orders, fills, P&L, latency)
       is unit tested (23 new tests); the live WS connect/reconnect loop was
       not exercised against production in this session - see Phase 11 for
       the planned replay-capture test.
-- [ ] Phase 4 — Rust arb detection
+- [x] **Phase 4** — Rust arb detection (`arb/`): loads the Phase 2
+      relationship config, indexes TRADABLE relationships by token so
+      `recompute_for_token` only evaluates relationships touching the
+      token that changed. Net Edge = settlement value − Σ depth-walked
+      VWAP leg cost − taker fees − modeled slippage buffer − safety buffer;
+      every leg cost comes from `BookStore::vwap_cost`, never a best-price
+      or midpoint shortcut (explicit test: a thin book that "looks"
+      profitable at best-price kills the trade once VWAP-walked). Fee
+      formula is flagged provisional per `docs/polymarket-api-notes.md`
+      and is a swappable, versioned parameter, not a hardcoded constant.
+      Scope note: only the order-book-executable "buy every leg" direction
+      is implemented; the on-chain mint-and-sell direction is out of scope.
+      16 new tests (46 total in the workspace).
 - [ ] Phase 5 — Rust execution state machine
 - [ ] Phase 6 — Rust risk module
 - [ ] Phase 7 — Reconciliation
