@@ -86,8 +86,22 @@ sql/migrations/  Postgres schema (opportunities, orders, fills, P&L, latency)
       it needs an EIP-712/secp256k1 signing dependency this project hasn't
       been asked to add; flagged for a dependency decision before Phase 10's
       SHADOW/LIVE wiring. 30 new tests (76 total in the workspace).
-- [ ] Phase 5 — Rust execution state machine
-- [ ] Phase 6 — Rust risk module
+- [x] **Phase 6** — Rust risk module (`risk/`): `limits.rs` defines
+      `RiskLimits` (max order size, max per-market/per-event exposure, max
+      unhedged notional, max unhedged time, max concurrent arb trades, max
+      open orders, daily loss limit) as a versioned parameter file - the
+      same file Phase 10's LIVE gate requires signed and present.
+      `state.rs` tracks live exposure/counters/daily P&L in RAM.
+      `checks.rs::pre_trade_check` is a hard blocking gate run before LEG1
+      entry - every limit has its own failing-test-when-exceeded case (9
+      tests), and daily loss is checked against net P&L so realized gains
+      properly offset losses rather than one-way-ratcheting. `kill_switch.rs`
+      is multi-level: token-scoped trips (stale book, sequence desync) block
+      only relationships touching that token; system-wide trips (API
+      failure, reconciliation mismatch, abnormal latency) block every new
+      LEG1 entry. Nothing clears a trip automatically - `reset_global`/
+      `reset_token` require an explicit operator + reason, both logged.
+      23 new tests (99 total in the workspace).
 - [ ] Phase 7 — Reconciliation
 - [ ] Phase 8 — Cold path Postgres + Python jobs
 - [ ] Phase 9 — Capital scaling pure function
