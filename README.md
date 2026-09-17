@@ -142,7 +142,20 @@ sql/migrations/  Postgres schema (opportunities, orders, fills, P&L, latency)
       trades (now fixed, with a regression test). 37 new Python tests (60
       total; 2 are DB integration tests against the real local Postgres
       instance, auto-skipped if none is reachable).
-- [ ] Phase 9 — Capital scaling pure function
+- [x] **Phase 9** — Capital scaling pure function
+      (`risk/src/sizing.rs::position_size`): a pure function of available
+      capital, live book depth, current market exposure, and a fixed risk
+      fraction. The fixed-fraction term grows linearly with capital, but
+      the result is always the minimum of that term and three independent
+      caps (exposure headroom, live depth, `max_order_size`) - so as
+      capital scales up, one of those caps eventually binds and size
+      plateaus rather than continuing to scale 1:1 with capital. Explicit
+      test: a 100x increase in capital produces a 1x increase in size once
+      capped, alongside a separate test proving size *does* scale linearly
+      below the cap, plus each binding-constraint case (depth-limited,
+      exposure-limited, already-at-limit -> zero, negative/zero inputs ->
+      zero not negative). 10 new tests (127 Rust tests total; 187 across
+      the whole workspace with Python's 60).
 - [ ] Phase 10 — Modes + LIVE gating
 - [ ] Phase 11 — Full test suite (integration, replay, fault-injection, kill-switch)
 
