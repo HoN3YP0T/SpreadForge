@@ -455,3 +455,387 @@ fn set_strategy_thresholds(state: &BridgeState, requested: &StrategyThresholds) 
     *state.strategy_thresholds.lock().unwrap() = requested.clone();
     CommandOutcome::ok()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::PlatformCeilings;
+    use rust_decimal_macros::dec;
+    use spreadforge_common::Size;
+    use spreadforge_events::EventBus;
+
+    fn ceilings() -> PlatformCeilings {
+        PlatformCeilings {
+            account_limits: RiskLimits {
+                max_order_size: Size::new(dec!(1000)).unwrap(),
+                max_per_market_exposure: dec!(5000),
+                max_per_event_exposure: dec!(15000),
+                max_unhedged_notional: dec!(10000),
+                max_unhedged_seconds: 30,
+                max_concurrent_arb_trades: 5,
+                max_open_orders: 20,
+                daily_loss_limit: dec!(2000),
+            },
+            max_slippage_bps: 100,
+            max_participation_pct: dec!(50),
+        }
+    }
+
+    fn state() -> BridgeState {
+        BridgeState::new(EventBus::default(), ceilings(), false)
+    }
+
+    fn state_with_live_unlocked() -> BridgeState {
+        BridgeState::new(EventBus::default(), ceilings(), true)
+    }
+
+    fn create(state: &BridgeState, label: &str) -> AccountId {
+        let outcome = validate_and_apply(
+            &DashboardCommand::AccountCreate {
+                label: label.into(),
+                mode: AccountMode::Paper,
+                capital_allocation: dec!(1000),
+            },
+            state,
+            "test",
+        );
+        assert!(outcome.accepted);
+        outcome.account_id.unwrap()
+    }
+
+    #[test]
+    fn account_create_returns_the_new_account_id() {
+        let s = state();
+        let id = create(&s, "A");
+        assert!(s.registry.lock().unwrap().get(&id).is_some());
+    }
+
+    #[test]
+    fn account_create_rejects_negative_capital() {
+        let s = state();
+        let outcome = validate_and_apply(
+            &DashboardCommand::AccountCreate {
+                label: "A".into(),
+                mode: AccountMode::Paper,
+                capital_allocation: dec!(-1),
+            },
+            &s,
+            "test",
+        );
+        assert!(!outcome.accepted);
+    }
+
+    #[test]
+    fn account_set_limits_rejects_when_any_field_exceeds_the_platform_ceiling() {
+        let s = state();
+        let id = create(&s, "A");
+        let mut limits = ceilings().account_limits;
+        limits.max_order_size = Size::new(dec!(999_999)).unwrap(); // way over the 1000 ceiling
+
+        let outcome = validate_and_apply(
+            &DashboardCommand::AccountSetLimits {
+                account_id: id,
+                limits,
+            },
+            &s,
+            "test",
+        );
+
+        assert!(!outcome.accepted);
+        assert!(outcome.reason.unwrap().contains("max_order_size"));
+        // Rejected - the account's limits must be unchanged, not partially applied.
+        assert_eq!(
+            s.registry
+                .lock()
+                .unwrap()
+                .get(&id)
+                .unwrap()
+                .risk_limits
+                .max_order_size,
+            ceilings().account_limits.max_order_size
+        );
+    }
+
+    #[test]
+    fn account_set_limits_accepts_when_within_the_platform_ceiling() {
+        let s = state();
+        let id = create(&s, "A");
+        let mut limits = ceilings().account_limits;
+        limits.max_order_size = Size::new(dec!(500)).unwrap();
+
+        let outcome = validate_and_apply(
+            &DashboardCommand::AccountSetLimits {
+                account_id: id,
+                limits: limits.clone(),
+            },
+            &s,
+            "test",
+        );
+
+        assert!(outcome.accepted);
+        assert_eq!(
+            s.registry
+                .lock()
+                .unwrap()
+                .get(&id)
+                .unwrap()
+                .risk_limits
+                .max_order_size,
+            limits.max_order_size
+        );
+    }
+
+    #[test]
+    fn account_set_limits_on_unknown_account_is_rejected() {
+        let s = state();
+        let outcome = validate_and_apply(
+            &DashboardCommand::AccountSetLimits {
+                account_id: AccountId::new_v4(),
+                limits: ceilings().account_limits,
+            },
+            &s,
+            "test",
+        );
+        assert!(!outcome.accepted);
+    }
+
+    #[test]
+    fn account_set_mode_to_live_is_rejected_when_bridge_is_locked() {
+        let s = state(); // live_mode_unlocked = false
+        let id = create(&s, "A");
+        let outcome = validate_and_apply(
+            &DashboardCommand::AccountSetMode {
+                account_id: id,
+                mode: AccountMode::Live,
+            },
+            &s,
+            "test",
+        );
+        assert!(!outcome.accepted);
+        assert_eq!(
+            s.registry.lock().unwrap().get(&id).unwrap().account.mode,
+            AccountMode::Paper
+        );
+    }
+
+    #[test]
+    fn account_set_mode_to_live_succeeds_when_bridge_is_unlocked() {
+        let s = state_with_live_unlocked();
+        let id = create(&s, "A");
+        let outcome = validate_and_apply(
+            &DashboardCommand::AccountSetMode {
+                account_id: id,
+                mode: AccountMode::Live,
+            },
+            &s,
+            "test",
+        );
+        assert!(outcome.accepted);
+        assert_eq!(
+            s.registry.lock().unwrap().get(&id).unwrap().account.mode,
+            AccountMode::Live
+        );
+    }
+
+    #[test]
+    fn disabling_one_account_does_not_affect_another() {
+        let s = state();
+        let a = create(&s, "A");
+        let b = create(&s, "B");
+
+        validate_and_apply(
+            &DashboardCommand::AccountDisable { account_id: a },
+            &s,
+            "test",
+        );
+
+        let registry = s.registry.lock().unwrap();
+        assert!(!registry.get(&a).unwrap().account.enabled);
+        assert!(registry.get(&b).unwrap().account.enabled);
+    }
+
+    #[test]
+    fn account_kill_switch_reset_only_touches_the_named_account() {
+        let s = state();
+        let a = create(&s, "A");
+        let b = create(&s, "B");
+        {
+            let mut registry = s.registry.lock().unwrap();
+            registry.get_mut(&a).unwrap().kill_switch.trip_global(
+                KillSwitchTrigger::ApiFailure {
+                    context: "x".into(),
+                },
+                spreadforge_common::FeedTimestamp::now(),
+            );
+            registry.get_mut(&b).unwrap().kill_switch.trip_global(
+                KillSwitchTrigger::ApiFailure {
+                    context: "x".into(),
+                },
+                spreadforge_common::FeedTimestamp::now(),
+            );
+        }
+
+        validate_and_apply(
+            &DashboardCommand::AccountKillSwitchReset {
+                account_id: a,
+                reason: "resolved".into(),
+            },
+            &s,
+            "ops",
+        );
+
+        let registry = s.registry.lock().unwrap();
+        assert!(!registry.get(&a).unwrap().kill_switch.is_globally_tripped());
+        assert!(registry.get(&b).unwrap().kill_switch.is_globally_tripped()); // untouched
+    }
+
+    #[test]
+    fn global_kill_switch_trips_every_account() {
+        let s = state();
+        let a = create(&s, "A");
+        let b = create(&s, "B");
+
+        validate_and_apply(
+            &DashboardCommand::GlobalKillSwitch {
+                reason: "manual halt".into(),
+            },
+            &s,
+            "ops",
+        );
+
+        let registry = s.registry.lock().unwrap();
+        assert!(registry.get(&a).unwrap().kill_switch.is_globally_tripped());
+        assert!(registry.get(&b).unwrap().kill_switch.is_globally_tripped());
+    }
+
+    #[test]
+    fn global_kill_switch_reset_clears_every_account() {
+        let s = state();
+        let a = create(&s, "A");
+        validate_and_apply(
+            &DashboardCommand::GlobalKillSwitch {
+                reason: "halt".into(),
+            },
+            &s,
+            "ops",
+        );
+        validate_and_apply(
+            &DashboardCommand::GlobalKillSwitchReset {
+                reason: "resolved".into(),
+            },
+            &s,
+            "ops",
+        );
+        assert!(!s
+            .registry
+            .lock()
+            .unwrap()
+            .get(&a)
+            .unwrap()
+            .kill_switch
+            .is_globally_tripped());
+    }
+
+    #[test]
+    fn allocate_capital_manual_exceeding_total_is_rejected_and_applies_nothing() {
+        let s = state();
+        let a = create(&s, "A");
+        let mut allocations = HashMap::new();
+        allocations.insert(a, dec!(99_999)); // way more than total_capital below
+
+        let outcome = validate_and_apply(
+            &DashboardCommand::AllocateCapitalManual {
+                total_capital: dec!(1000),
+                allocations,
+            },
+            &s,
+            "ops",
+        );
+
+        assert!(!outcome.accepted);
+        // capital_allocation must be unchanged from account creation (1000), not overwritten.
+        assert_eq!(
+            s.registry
+                .lock()
+                .unwrap()
+                .get(&a)
+                .unwrap()
+                .account
+                .capital_allocation,
+            dec!(1000)
+        );
+    }
+
+    #[test]
+    fn allocate_capital_manual_within_total_is_applied() {
+        let s = state();
+        let a = create(&s, "A");
+        let mut allocations = HashMap::new();
+        allocations.insert(a, dec!(750));
+
+        let outcome = validate_and_apply(
+            &DashboardCommand::AllocateCapitalManual {
+                total_capital: dec!(1000),
+                allocations,
+            },
+            &s,
+            "ops",
+        );
+
+        assert!(outcome.accepted);
+        assert_eq!(
+            s.registry
+                .lock()
+                .unwrap()
+                .get(&a)
+                .unwrap()
+                .account
+                .capital_allocation,
+            dec!(750)
+        );
+    }
+
+    #[test]
+    fn strategy_thresholds_exceeding_ceiling_are_rejected() {
+        let s = state();
+        let thresholds = StrategyThresholds {
+            max_slippage_bps: 99999,
+            ..StrategyThresholds::default()
+        }; // way over the 100bps ceiling
+
+        let outcome = validate_and_apply(
+            &DashboardCommand::StrategySetThresholds(thresholds),
+            &s,
+            "ops",
+        );
+        assert!(!outcome.accepted);
+    }
+
+    #[test]
+    fn strategy_thresholds_within_ceiling_are_applied() {
+        let s = state();
+        let thresholds = StrategyThresholds {
+            max_slippage_bps: 50,
+            ..StrategyThresholds::default()
+        };
+
+        let outcome = validate_and_apply(
+            &DashboardCommand::StrategySetThresholds(thresholds.clone()),
+            &s,
+            "ops",
+        );
+        assert!(outcome.accepted);
+        assert_eq!(s.strategy_thresholds.lock().unwrap().max_slippage_bps, 50);
+    }
+
+    #[test]
+    fn start_pause_stop_new_all_update_trading_status() {
+        let s = state();
+        validate_and_apply(&DashboardCommand::Start, &s, "ops");
+        assert_eq!(*s.trading_status.lock().unwrap(), TradingStatus::Running);
+        validate_and_apply(&DashboardCommand::Pause, &s, "ops");
+        assert_eq!(*s.trading_status.lock().unwrap(), TradingStatus::Paused);
+        validate_and_apply(&DashboardCommand::StopNew, &s, "ops");
+        assert_eq!(*s.trading_status.lock().unwrap(), TradingStatus::StoppedNew);
+    }
+}
