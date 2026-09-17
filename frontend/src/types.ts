@@ -125,6 +125,7 @@ export interface AccountSnapshot {
   total_unhedged_notional: string;
   daily_net_pnl: string;
   kill_switch_global_tripped: boolean;
+  risk_limits: RiskLimits;
 }
 
 export interface StrategyThresholds {

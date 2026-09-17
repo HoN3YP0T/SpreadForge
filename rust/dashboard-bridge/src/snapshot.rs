@@ -11,6 +11,7 @@ use chrono::Utc;
 use rust_decimal::Decimal;
 use serde::Serialize;
 use spreadforge_accounts::Account;
+use spreadforge_risk::RiskLimits;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -27,6 +28,10 @@ pub struct AccountSnapshot {
     pub total_unhedged_notional: Decimal,
     pub daily_net_pnl: Decimal,
     pub kill_switch_global_tripped: bool,
+    /// This account's own risk limits (not the platform ceiling) - included
+    /// so a dashboard client can compute "N% of limit" alerts itself
+    /// without a second source of truth for what the limit is.
+    pub risk_limits: RiskLimits,
 }
 
 #[derive(Debug, Serialize)]
@@ -60,6 +65,7 @@ pub fn build_snapshot(state: &Arc<BridgeState>) -> StateSnapshot {
             total_unhedged_notional: ctx.risk_state.total_unhedged_notional(),
             daily_net_pnl: ctx.risk_state.daily_net_pnl(now),
             kill_switch_global_tripped: ctx.kill_switch.is_globally_tripped(),
+            risk_limits: ctx.risk_limits.clone(),
         })
         .collect();
     drop(registry);
@@ -136,6 +142,35 @@ mod tests {
                 "snapshot JSON must never contain {forbidden}"
             );
         }
+    }
+
+    #[test]
+    fn snapshot_carries_each_accounts_own_risk_limits() {
+        let state = Arc::new(BridgeState::new(EventBus::default(), ceilings(), false));
+        let account = Account {
+            id: spreadforge_events::AccountId::new_v4(),
+            label: "desk-1".into(),
+            mode: AccountMode::Paper,
+            enabled: true,
+            capital_allocation: dec!(10000),
+            created_at: Utc::now(),
+        };
+        state
+            .registry
+            .lock()
+            .unwrap()
+            .add(AccountContext::new(
+                account,
+                ceilings().account_limits,
+                Utc::now(),
+            ))
+            .unwrap();
+
+        let snapshot = build_snapshot(&state);
+        assert_eq!(
+            snapshot.accounts[0].risk_limits.daily_loss_limit,
+            dec!(2000)
+        );
     }
 
     #[test]

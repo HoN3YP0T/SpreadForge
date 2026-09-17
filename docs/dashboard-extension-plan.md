@@ -170,7 +170,49 @@ each step lands so a new session can resume without re-deriving context.
       submitted an over-ceiling `Set Limits` value -> the bridge's exact
       rejection reason rendered in the UI. Zero browser console errors in
       any of these runs.
-- [ ] **Step 8 - Alerts** (derived from bus events).
+- [x] **Step 8 - Alerts.** Note: the original spec's exact 10 condition
+      names weren't preserved through an earlier context-compaction in
+      this session, so these were derived fresh from the signals actually
+      available on the bus/snapshot (every risk-limit field, every event
+      type) rather than reconstructed from memory - rename/adjust freely
+      if the original wording differs.
+      Ten named real-time conditions
+      (`frontend/src/state/alerts.ts::computeAlerts`), each a pure function
+      of `DashboardState` (bus events + latest snapshot) already collected
+      by Step 5/6's reducer - no second event log, so alerts can't drift
+      from what the panels are showing:
+      1. Kill Switch Tripped (critical) - any account's
+         `kill_switch_global_tripped`.
+      2. Risk Check Rejected (warning) - most recent `RiskCheck` with
+         `passed: false`.
+      3. Reconciliation Mismatch (critical) - most recent
+         `ReconciliationResult` with `clean: false`.
+      4. Daily Loss Limit Warning (warning, >=80%) / 5. Daily Loss Limit
+         Breached (critical, >=100%) - account `daily_net_pnl` vs. that
+         account's own `risk_limits.daily_loss_limit`.
+      6. Unhedged Notional Warning (warning, >=80% of
+         `risk_limits.max_unhedged_notional`).
+      7. Concurrent Trades At Capacity / 8. Open Orders At Capacity
+         (warning) - account counters vs. that account's own
+         `risk_limits.max_concurrent_arb_trades`/`max_open_orders`.
+      9. Opportunity Rejection Spike (warning) - >=10 of the last 20
+         opportunity events were `OpportunityRejected`.
+      10. Order Book Feed Stale (warning) - a token's last `BookUpdate` is
+          older than `strategy_thresholds.max_book_age_ms`; the only
+          time-based condition, so `useAlerts.ts` ticks a local 1s clock
+          purely to re-evaluate it (never a network poll).
+      Conditions 4-8 needed each account's own risk limits, which the
+      snapshot didn't carry before this step - `AccountSnapshot` (Rust
+      `snapshot.rs`) gained a `risk_limits: RiskLimits` field (2 new
+      tests: one asserting it round-trips, reusing the existing
+      secret-exposure test which still passes unchanged since
+      `RiskLimits` has no credential fields). `AlertsBar.tsx` renders a
+      collapsed severity-count strip under the status bar that expands to
+      the full list with title/message/timestamp per alert.
+      Verified live: tripped the global kill switch through the real
+      command stack and watched the Alerts bar go from "No active alerts"
+      to "1 critical" to an expanded "Kill Switch Tripped" row, purely
+      from the live WS event, zero console errors.
 - [ ] **Step 9 - Tests**: allocator/account-isolation unit tests (already
       substantially covered in Steps 1-2's own test suites - revisit for
       completeness), a hard-limit-rejection integration test hitting the

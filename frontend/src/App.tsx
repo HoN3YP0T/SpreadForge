@@ -1,6 +1,8 @@
 import { useCallback, useMemo, useState } from "react";
 import { useDashboardState } from "./state/useDashboardState";
+import { useAlerts } from "./state/useAlerts";
 import { StatusBar } from "./components/StatusBar";
+import { AlertsBar } from "./components/AlertsBar";
 import { CorePerformancePanel } from "./components/CorePerformancePanel";
 import { OpportunityScannerPanel } from "./components/OpportunityScannerPanel";
 import { LiveExecutionPanel } from "./components/LiveExecutionPanel";
@@ -9,6 +11,7 @@ import { AccountPanel } from "./components/AccountPanel";
 
 export default function App() {
   const { state, connected, snapshotError, refreshSnapshot } = useDashboardState();
+  const alerts = useAlerts(state);
   const [analyticsRefreshKey, setAnalyticsRefreshKey] = useState(0);
 
   // Bumped whenever an accepted command changes state (see handleRefresh) -
@@ -36,6 +39,7 @@ export default function App() {
         onRefresh={handleRefresh}
       />
       {snapshotError && <div className="error-banner">/api/state: {snapshotError}</div>}
+      <AlertsBar alerts={alerts} />
 
       <div className="panel-grid">
         <CorePerformancePanel thresholds={state.snapshot?.strategy_thresholds} refreshKey={analyticsRefreshKey} />

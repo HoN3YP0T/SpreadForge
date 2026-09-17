@@ -259,6 +259,57 @@ select {
   flex-shrink: 0;
 }
 
+.alerts-bar {
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-1);
+  flex-shrink: 0;
+}
+
+.alerts-bar-clear {
+  padding: 4px 14px;
+  font-size: 11px;
+}
+
+.alerts-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  justify-content: flex-start;
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  padding: 4px 14px;
+}
+
+.alerts-toggle:hover {
+  background: var(--bg-2);
+}
+
+.alerts-list {
+  max-height: 160px;
+  overflow-y: auto;
+  border-top: 1px solid var(--border);
+}
+
+.alert-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 14px;
+  border-bottom: 1px solid var(--bg-2);
+  font-size: 11px;
+}
+
+.alert-row.alert-critical {
+  background: rgba(255, 92, 92, 0.06);
+}
+
+.alert-message {
+  flex: 1;
+  color: var(--text-1);
+}
+
 .error-banner {
   background: rgba(255, 92, 92, 0.12);
   color: var(--red);
