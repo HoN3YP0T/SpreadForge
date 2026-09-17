@@ -1,245 +1,313 @@
 # SpreadForge
 
-Polymarket CLOB spread-arbitrage system: a Rust hot path (feed, book state, arb
-math, execution, risk) and a Python cold path (discovery, relationship
-validation, backtesting, analytics, adaptive parameter tuning). The two
-runtimes only ever communicate through versioned parameter files/config and a
-shared Postgres instance — never a live RPC call from the hot path.
+**In one sentence:** SpreadForge watches prediction-market prices on
+Polymarket, looks for pairs of bets that are mispriced against each other,
+and gives you a control panel (dashboard) to manage that safely across
+multiple accounts.
 
-## Layout
+Think of it like this: imagine two vending machines selling opposite
+tickets to the same raffle. If "Team A wins" costs 40 cents and "Team A
+loses" costs 55 cents, buying both guarantees you get $1 back for 95
+cents — a free 5 cents, no matter who wins. SpreadForge's job is to spot
+moments like that automatically, check that it's actually safe to act on,
+and (eventually) place both trades. Everything is built with hard safety
+limits and a kill switch, and nothing here has ever placed a real trade
+with real money.
+
+---
+
+## ⚠️ Read this before anything else
+
+- **No real trading has ever happened.** Every test in this project uses
+  fake ("paper") money or simulated data. There is no code path that
+  signs and submits a real order to Polymarket yet.
+- **The dashboard (web UI) is fully working today.** You can run it,
+  create paper accounts, click every button, and watch alerts fire live.
+  That part is genuinely done and tested.
+- **The actual trading engine is not wired into a running loop yet.** The
+  pieces that watch the market, detect an opportunity, and execute a
+  trade all exist and are individually tested, but nobody has connected
+  them into one live process. So even in "paper" mode, nothing is
+  actually scanning the real market right now — the dashboard has
+  accounts and controls, but no live strategy feeding it yet.
+- **Only run this on your own computer or a private server**, reachable
+  only by you (localhost or an SSH tunnel/VPN — see the deploy guide
+  below). Both backend services *refuse to start* if you try to make them
+  listen on a public network address — that's on purpose. Opening this to
+  the internet needs a login system added first, which doesn't exist yet.
+
+If you keep these four points in mind, everything below will make sense.
+
+---
+
+## What it can do today (features)
+
+- **Live dashboard** — a dark, trading-terminal-style webpage showing:
+  - overall status (running/paused), a kill switch, and a live connection
+    light
+  - performance numbers (win rate, average edge, daily profit/loss)
+  - a live feed of opportunities the strategy would have acted on
+  - a live feed of trade progress and fills
+  - a live order book view
+  - an accounts panel: create accounts, turn them on/off, set limits,
+    reset a tripped kill switch, and split capital between them
+- **Real-time alerts** — 10 built-in warning types (kill switch tripped,
+  a risk check failed, daily loss limit approaching, stale market data,
+  and more), all appearing instantly, no page refresh needed
+- **Hard safety limits, enforced in code, not just suggested** — every
+  account has its own maximum order size, maximum exposure, maximum
+  daily loss, etc. A dashboard command that tries to exceed those limits
+  is rejected with a clear reason, and it's impossible to bypass this
+  from the web UI
+- **Kill switch** — one click stops all new trades instantly, globally or
+  per account; it never clears itself, only an explicit reset does
+- **Full audit trail** — every command anyone issues from the dashboard
+  is written to the database with who did it and when
+- **Analytics** — the same profit/loss and performance numbers a backtest
+  or research script computes are the exact numbers the dashboard shows
+  (one shared source of truth, not two separate calculations)
+
+## What it can't do yet
+
+- Actually watch the live market and detect a real opportunity in
+  real time (the pieces exist, they're just not connected into a running
+  loop)
+- Actually sign and place a real order on Polymarket
+- Let more than one person use it without them sharing the same computer
+  or tunnel (no login/accounts-for-humans system yet — "accounts" in this
+  project means *trading* accounts, not user logins)
+
+---
+
+## How it works (the short version)
+
+There are two halves that never talk to each other directly — they only
+share a database and files, on purpose, so a bug in one can't reach into
+the other's memory:
+
+1. **The "brain" (Python)** — pulls market data from Polymarket, figures
+   out which pairs of bets are actually the same event ("Team A wins" vs
+   "Team A loses"), and studies past data to tune settings. This is slow,
+   careful, offline work.
+2. **The "reflexes" (Rust)** — designed to watch live prices, do the
+   split-second math, run every trade through a hard safety check, and
+   place two matched trades almost instantly. Fast, strict, online work.
+   *(This is the part that isn't wired into a live loop yet — see the
+   warning above.)*
+
+On top of both of those sits the **dashboard**, built to manage everything
+without ever weakening those safety checks:
+
+```
+  Your browser   →   dashboard-api   →   dashboard-bridge   →   trading engine
+ (the webpage)        (Python web         (Rust — the only        pieces
+                        server)            door in/out of the
+                                            safety-checked
+                                            trading state)
+                                                  │
+                                                  ▼
+                                              PostgreSQL
+                                        (history + audit log)
+```
+
+- **`dashboard-bridge`** (Rust) is the only thing allowed to touch trading
+  accounts and safety limits. Every button in the web UI ultimately calls
+  this, and it either accepts or rejects the request with a reason — it
+  can't be talked around.
+- **`dashboard-api`** (Python) is the web server your browser actually
+  talks to. It never changes trading state itself; it just forwards
+  requests to `dashboard-bridge` and streams live updates back to the
+  page.
+- **The webpage** shows live data the moment it happens (via a
+  live connection), not by repeatedly asking "anything new?" every few
+  seconds.
+
+---
+
+## Tech stack
+
+| Piece | Technology |
+|---|---|
+| Trading engine (not yet live-wired) | Rust |
+| Research/backtesting/analytics | Python (pandas, SQLAlchemy) |
+| Dashboard backend bridge | Rust (axum) |
+| Dashboard API server | Python (FastAPI) |
+| Web UI | React + TypeScript + Vite |
+| Database | PostgreSQL |
+
+---
+
+## What you need before you can use it
+
+### To run the dashboard on your own computer (works today)
+
+A checklist of software to install first:
+
+- [ ] **Rust** (to build/run `dashboard-bridge`) — [rustup.rs](https://rustup.rs)
+- [ ] **Python 3.11+** (to run `dashboard-api`)
+- [ ] **Node.js 20+** (to run the web UI)
+- [ ] **PostgreSQL 14+** (to store history and the audit log)
+
+No Polymarket account, API key, or crypto wallet is needed for this —
+the dashboard works fully with fake ("paper") accounts you create
+yourself in the UI.
+
+### Credentials/secrets — what's actually required right now
+
+Copy `.env.example` to `.env` and fill it in. Here's what each thing
+is and whether you actually need it yet:
+
+| Variable | Do you need it now? | What it's for |
+|---|---|---|
+| `DATABASE_URL` | **Yes** | Where your PostgreSQL database lives |
+| `SPREADFORGE_SECRETS_MASTER_KEY` | Optional | Encrypts saved credentials at rest; nothing uses this yet, but pick a real random value anyway (not the placeholder) |
+| `DASHBOARD_BRIDGE_BIND_ADDR` | No, has a working default | Which local address the Rust bridge listens on |
+| `DASHBOARD_API_BIND_HOST` / `DASHBOARD_API_BIND_PORT` | No, has a working default | Which local address the Python API listens on |
+| `DASHBOARD_BRIDGE_URL` / `DASHBOARD_BRIDGE_WS_URL` | No, has a working default | How the Python API finds the Rust bridge |
+| `VITE_DASHBOARD_API_URL` / `VITE_DASHBOARD_WS_URL` | No, has a working default | How the webpage finds the Python API |
+
+Everything below is **only needed once real trading is built and you're
+ready to try it with a real Polymarket account** — skip all of this for
+now:
+
+| Variable | What it's for |
+|---|---|
+| `POLYMARKET_WALLET_PRIVATE_KEY` | Your Polymarket wallet's private key (extremely sensitive — never share it) |
+| `POLYMARKET_FUNDER_ADDRESS` | The wallet address that holds your trading funds |
+| `POLYMARKET_API_KEY` / `POLYMARKET_API_SECRET` / `POLYMARKET_API_PASSPHRASE` | Polymarket's own API login credentials |
+| `POLYGON_RPC_URL` | Access to a Polygon blockchain node (Polymarket runs on Polygon) |
+| `SPREADFORGE_RISK_LIMITS_FILE` / `SPREADFORGE_RISK_SIGNING_KEY` | A signed file proving a human approved the safety limits, required before real ("LIVE") trading is allowed to start |
+
+---
+
+## Quick start (run it on your own computer)
+
+Open four terminal windows/tabs.
+
+**1. Start a database:**
+```bash
+createdb spreadforge
+psql -d spreadforge -f sql/migrations/0001_initial_schema.sql
+psql -d spreadforge -f sql/migrations/0002_dashboard_accounts.sql
+```
+
+**2. Start the Rust bridge** (holds trading accounts + safety limits):
+```bash
+cd rust
+cargo run -p spreadforge-dashboard-bridge --bin dashboard-bridge
+```
+
+**3. Start the Python API** (what the webpage talks to):
+```bash
+cd dashboard-api
+pip install -e ".[dev]"
+DATABASE_URL=postgresql://localhost:5432/spreadforge \
+  uvicorn spreadforge_dashboard_api.main:app --host 127.0.0.1 --port 8000
+```
+
+**4. Start the webpage:**
+```bash
+cd frontend
+npm install
+npm run dev
+```
+
+Now open **http://127.0.0.1:5173** in your browser. Create an account,
+click around, and try tripping the kill switch — everything you see
+updates live.
+
+---
+
+## Deploying this to a server
+
+### The safe way (recommended): a private server, reached over a tunnel
+
+This gives your team access without exposing anything to the public
+internet or changing any code — because **neither backend service will
+start if you tell it to listen on a public address**, by design.
+
+1. Set up the server with the same checklist as above (Rust, Python,
+   Node, PostgreSQL).
+2. Run all three services (bridge, API, webpage) on the server exactly
+   as in the Quick Start above — they'll bind to `127.0.0.1` there too.
+3. Anyone who needs access connects with an SSH tunnel:
+   ```bash
+   ssh -L 5173:127.0.0.1:5173 -L 8000:127.0.0.1:8000 -L 8100:127.0.0.1:8100 you@your-server
+   ```
+4. They open `http://127.0.0.1:5173` in their own browser — it now
+   quietly routes through the tunnel to the real server.
+
+This is the officially supported way to share this today. It needs no
+code changes and doesn't create any new security risk.
+
+### If you actually need it reachable directly over the network
+
+This is **not supported yet on purpose**, because right now *anyone* who
+can reach the web address could create accounts, trip the kill switch, or
+change safety limits — there is no login system. Before doing this, the
+project would need:
+
+1. Real authentication added to `POST /command` (at minimum a shared
+   secret; ideally a proper per-person login)
+2. The loopback-only checks in `rust/dashboard-bridge/src/main.rs` and
+   `dashboard-api/spreadforge_dashboard_api/config.py` deliberately
+   relaxed (they currently refuse to bind anywhere but `127.0.0.1` — this
+   is intentional and won't silently go away)
+3. HTTPS in front of it (a reverse proxy like nginx/Caddy, since neither
+   service terminates HTTPS itself)
+
+Don't attempt this without doing all three — use the SSH tunnel method
+above instead.
+
+### Running the services long-term (so they survive a reboot)
+
+Whichever machine you run this on, use a process manager instead of
+leaving a terminal window open — `systemd` (Linux), `pm2` (for the
+frontend), or a Docker Compose setup all work fine. This project doesn't
+ship one yet; the three commands under Quick Start are what each service
+needs to run.
+
+---
+
+## Project layout
 
 ```
 rust/
-  common/       shared types (ids, Price/Size, Side, Mode) — RAM-only
-  feed/         WS client + REST snapshot bootstrap, sequence validation, resync
-  book/         in-memory order book per token
-  arb/          relationship-aware arb detection, VWAP depth-walked pricing
-  execution/    FOUND->VALIDATE->APPROVE->LEG1->LEG2->HEDGED->COMPLETE state machine
-  risk/         hard pre-trade checks + multi-level kill switch
-  recon/        REST reconciliation against exchange-reported state
-  bin/hotpath/  binary wiring the above together
+  common/, feed/, book/, arb/, execution/, risk/, recon/  → the trading-engine pieces (not yet wired into a live loop)
+  bin/hotpath/       → mode selection + the LIVE-mode safety gate
+  accounts/          → trading-account model + encrypted-secret storage
+  events/            → the live event bus every part reports onto
+  dashboard-bridge/  → the only door in/out of trading state (see "How it works")
 
 python/
-  spreadforge/
-    discovery/    pull Polymarket markets
-    validation/   relationship classification + resolution-rule verification
-    backtest/     replay against recorded book data
-    analytics/    net edge, fill rates, slippage, P&L, latency, throughput
-    optimizer/    adaptive parameter tuning -> versioned parameter file
-    common/       env-var config shared by the above
-  tests/
+  spreadforge/discovery, validation, backtest, analytics, optimizer  → the "brain" described above
 
-sql/migrations/  Postgres schema (opportunities, orders, fills, P&L, latency)
+dashboard-api/    → the Python web server the dashboard talks to
+frontend/         → the React web UI (the dashboard itself)
+sql/migrations/   → the database schema
+docs/             → detailed build history and design notes
 ```
 
-## Status
+## Where to read more
 
-- [x] **Phase 1** — repo scaffold: Rust workspace + Python package compile/import
-      and their placeholder tests pass. Config is env-var based
-      (`.env.example` has placeholder names only).
-- [x] **Phase 2** — Python discovery (Gamma API client) + relationship
-      validation (`YES_NO_COMPLEMENT`/`MULTI_OUTCOME_EXHAUSTIVE` structural,
-      `VERIFIED_EQUIVALENT`/`VERIFIED_CONDITIONAL` human-curated only, text
-      similarity never auto-validates) + versioned config writer. See
-      `docs/polymarket-api-notes.md` for verified vs. unverified API details.
-- [x] **Phase 3** — Rust book state (`book/`: `BTreeMap`-backed levels,
-      depth-walked VWAP cost, never midpoint) + feed (`feed/`: WS wire
-      parsing, REST snapshot bootstrap/resync, exponential backoff with
-      jitter). Polymarket's WS feed exposes no exchange sequence number, so
-      gap handling is REST-resync-on-{initial-connect, reconnect,
-      unknown-token, staleness-timeout} rather than sequence-number replay
-      - see `docs/polymarket-api-notes.md`. Parsing/book-state/backoff logic
-      is unit tested (23 new tests); the live WS connect/reconnect loop was
-      not exercised against production in this session - see Phase 11 for
-      the planned replay-capture test.
-- [x] **Phase 4** — Rust arb detection (`arb/`): loads the Phase 2
-      relationship config, indexes TRADABLE relationships by token so
-      `recompute_for_token` only evaluates relationships touching the
-      token that changed. Net Edge = settlement value − Σ depth-walked
-      VWAP leg cost − taker fees − modeled slippage buffer − safety buffer;
-      every leg cost comes from `BookStore::vwap_cost`, never a best-price
-      or midpoint shortcut (explicit test: a thin book that "looks"
-      profitable at best-price kills the trade once VWAP-walked). Fee
-      formula is flagged provisional per `docs/polymarket-api-notes.md`
-      and is a swappable, versioned parameter, not a hardcoded constant.
-      Scope note: only the order-book-executable "buy every leg" direction
-      is implemented; the on-chain mint-and-sell direction is out of scope.
-      16 new tests (46 total in the workspace).
-- [x] **Phase 5** — Rust execution state machine (`execution/`):
-      `state.rs` is a pure `(State, Event) -> Result<State, TransitionError>`
-      table implementing FOUND → VALIDATE → APPROVE → LEG1 → LEG2 → HEDGED →
-      COMPLETE, plus a tested path for every failure mode - reject (safe,
-      zero exposure), Leg1/Leg2 timeout, Leg1/Leg2 partial fill (Leg2 partial
-      supports a top-up retry before falling back to unwind), disappearing
-      liquidity before Leg2, and a kill switch/forced unwind that's legal
-      from any non-terminal state and routes to `Cancelled` (no exposure) or
-      `UnwindInProgress` (exposure exists) accordingly. Every recovery path
-      funnels through `UnwindInProgress` -> `Unwound` or `UnwindFailed`
-      (residual exposure, must escalate to Phase 6's kill switch - never a
-      silent terminal state). `machine.rs` wraps the pure table with an
-      append-only transition history and `tracing`-logged latency at every
-      stage (feed/detection/risk-check/submit/ack/fill,
-      `latency.rs`). `gateway.rs` defines the `OrderGateway` seam and a
-      `PaperGateway` that simulates fills against the real book (VWAP-walked,
-      GTC/FOK/FAK-aware) with no network exposure, for PAPER mode and
-      testing. A live signed-order gateway is intentionally not built yet -
-      it needs an EIP-712/secp256k1 signing dependency this project hasn't
-      been asked to add; flagged for a dependency decision before Phase 10's
-      SHADOW/LIVE wiring. 30 new tests (76 total in the workspace).
-- [x] **Phase 6** — Rust risk module (`risk/`): `limits.rs` defines
-      `RiskLimits` (max order size, max per-market/per-event exposure, max
-      unhedged notional, max unhedged time, max concurrent arb trades, max
-      open orders, daily loss limit) as a versioned parameter file - the
-      same file Phase 10's LIVE gate requires signed and present.
-      `state.rs` tracks live exposure/counters/daily P&L in RAM.
-      `checks.rs::pre_trade_check` is a hard blocking gate run before LEG1
-      entry - every limit has its own failing-test-when-exceeded case (9
-      tests), and daily loss is checked against net P&L so realized gains
-      properly offset losses rather than one-way-ratcheting. `kill_switch.rs`
-      is multi-level: token-scoped trips (stale book, sequence desync) block
-      only relationships touching that token; system-wide trips (API
-      failure, reconciliation mismatch, abnormal latency) block every new
-      LEG1 entry. Nothing clears a trip automatically - `reset_global`/
-      `reset_token` require an explicit operator + reason, both logged.
-      23 new tests (99 total in the workspace).
-- [x] **Phase 7** — Reconciliation (`recon/`): `auth.rs` implements L2
-      HMAC-SHA256 request signing (only needs `hmac`/`sha2`/`base64`, not
-      wallet/EIP-712 signing, so this was buildable now) - self-consistent
-      and tested for determinism/uniqueness, but NOT verified against a real
-      Polymarket server response (no authenticated call was made against
-      production - see `docs/polymarket-api-notes.md`). `client.rs` reads
-      `GET /data/orders` and `GET /data/trades`; `positions.rs` derives net
-      positions from settled trades (the dedicated positions endpoint's
-      schema couldn't be confirmed - documented, not guessed).
-      `reconcile.rs::reconcile` is a pure diff between local state and
-      exchange-reported orders/positions, and `apply_corrections` always
-      overwrites local with the exchange's value, logging every correction
-      via `tracing::warn` - explicit test proves local state ends up
-      matching the exchange exactly (not a blend) and a second reconcile
-      pass comes back clean. 18 new tests (117 total in the workspace).
-- [x] **Phase 8** — Cold path Postgres + Python jobs:
-      `sql/migrations/0001_initial_schema.sql` (opportunities, trades,
-      orders, fills, latency_stages, reconciliation_corrections, daily_pnl,
-      parameter_versions) - applied against a real local Postgres 16
-      instance and round-tripped with real inserts/reads, not just eyeballed
-      SQL. `backtest/arb_math.py` + `replay.py` mirror the Rust VWAP/net-edge
-      math (documented as the research/backtest copy, not the execution
-      authority, and must be kept in sync with Rust by hand) to replay
-      recorded book snapshots into historical opportunities.
-      `analytics/metrics.py` computes net edge, paired-execution %,
-      partial-fill rate, avg captured edge, slippage, fees, leg-loss rate,
-      profit factor, max drawdown, capital utilization, latency percentiles,
-      and throughput, all as pure pandas transforms. `optimizer/tune.py` is
-      a bounded, rule-based adaptive controller (not a trained model - out
-      of scope) that nudges slippage/safety-buffer/min-net-edge toward
-      realized outcomes, one clamped step per run; `param_writer.py` writes
-      the result as a new versioned parameter file, never into Rust's
-      runtime state. `optimizer/__main__.py` wires DB -> analytics -> tune
-      -> param_writer into one runnable job - smoke-tested end-to-end
-      against real seeded Postgres data (25 trades, 20% unwind rate), which
-      caught and fixed a real bug: `profit_factor` was only looking at
-      `COMPLETE` trades and silently ignoring realized losses from unwound
-      trades (now fixed, with a regression test). 37 new Python tests (60
-      total; 2 are DB integration tests against the real local Postgres
-      instance, auto-skipped if none is reachable).
-- [x] **Phase 9** — Capital scaling pure function
-      (`risk/src/sizing.rs::position_size`): a pure function of available
-      capital, live book depth, current market exposure, and a fixed risk
-      fraction. The fixed-fraction term grows linearly with capital, but
-      the result is always the minimum of that term and three independent
-      caps (exposure headroom, live depth, `max_order_size`) - so as
-      capital scales up, one of those caps eventually binds and size
-      plateaus rather than continuing to scale 1:1 with capital. Explicit
-      test: a 100x increase in capital produces a 1x increase in size once
-      capped, alongside a separate test proving size *does* scale linearly
-      below the cap, plus each binding-constraint case (depth-limited,
-      exposure-limited, already-at-limit -> zero, negative/zero inputs ->
-      zero not negative). 10 new tests (127 Rust tests total; 187 across
-      the whole workspace with Python's 60).
-- [x] **Phase 10** — Modes + LIVE gating: `common::Mode` (Phase 1) plus
-      `risk/src/live_gate.rs::gate_startup` - the single gate every startup
-      path goes through. Non-LIVE modes are always ungated (they never
-      place real orders). LIVE requires both `--confirm-live` AND a
-      `SignedRiskLimits` file whose HMAC-SHA256 signature (over the
-      canonical JSON of `RiskLimits`, keyed by an operator-held signing key
-      that's never embedded in the file itself) verifies - each requirement
-      is independently necessary (flag-only, file-only, wrong-key, and
-      tampered-file cases all have their own tests). Wired into
-      `bin/hotpath`'s actual CLI (`clap`, `--mode`/`--confirm-live`/
-      `--risk-limits-file`, `SPREADFORGE_RISK_SIGNING_KEY` env var) and
-      manually verified end-to-end by running the real binary: discovery
-      mode starts with no flags; LIVE refuses with no flag, refuses with
-      the flag but no file, refuses with a wrong signing key, refuses with
-      a tampered (re-signed-looking but altered) file, and starts only
-      with a validly signed file + the flag together. 8 new tests (135
-      Rust tests total; 195 across the whole workspace).
-- [x] **Phase 11** — Full test suite, on top of the ~170 module-level unit
-      tests accumulated through Phases 1-10:
-      - **Integration** (`execution/tests/integration.rs`, 4 tests): risk
-        gate -> state machine -> `PaperGateway` -> risk bookkeeping wired
-        together for a full paired-execution happy path, a reject that
-        never touches the gateway, a disappearing-liquidity unwind, and a
-        reconciliation mismatch that trips the kill switch and blocks new
-        LEG1 entries until an explicit reset.
-      - **Replay** (`feed/tests/replay_capture.rs`): replays a
-        recorded-format capture fixture through the real
-        parse -> convert -> `apply_book_event` pipeline (not a
-        reimplementation) and asserts reconstructed book state, including
-        a price_change for a never-snapshotted token surfacing as the
-        gap-requiring-resync case. Explicitly documented as a synthetic
-        fixture (no live Polymarket connection was made), not an actual
-        recording.
-      - **Fault injection**: dropped connection
-        (`feed/tests/dropped_connection.rs`) runs `FeedEngine` against a
-        real local WebSocket server that accepts-then-immediately-closes
-        repeatedly, proving the reconnect-with-backoff loop actually
-        recovers - this test caught and fixed a real bug (`ThreadRng` held
-        across `.await` points made `FeedEngine::run`'s future `!Send`,
-        which would have broken `tokio::spawn`ing it on a multi-threaded
-        runtime in the real binary). Sequence gap is covered by the replay
-        test above plus `BookStore`'s `UnknownToken` unit tests. Partial
-        fill, reject, and reconciliation mismatch are each covered by both
-        dedicated unit tests and the integration tests above.
-      - **Kill switch**: all 5 documented triggers (stale book, sequence
-        desync, API failure, reconciliation mismatch, abnormal latency)
-        have dedicated trigger-scope tests in `risk/src/kill_switch.rs`,
-        plus the reconciliation-mismatch integration test ties a real
-        trigger through to blocking LEG1 entries and requiring an explicit
-        reset.
-      - 10 new Rust tests. **198 tests total across the workspace** (138
-        Rust + 60 Python), `cargo fmt --check` and
-        `cargo clippy --workspace --all-targets` both clean.
+- `docs/phase-build-log.md` — the detailed, phase-by-phase build log for
+  the trading-engine pieces (Rust hot path + Python cold path)
+- `docs/dashboard-extension-plan.md` — the full, detailed build log for
+  the dashboard/accounts/alerts system, including every known gap and
+  limitation, kept up to date as the project's continuity record
+- `docs/polymarket-api-notes.md` — notes on Polymarket's API from
+  building the feed/reconciliation pieces
+- `frontend/README.md` — dashboard-specific run instructions
 
-## Running
+## Modes (for the trading engine, once it's live-wired)
 
-Rust:
-```
-cd rust && cargo build --workspace && cargo test --workspace
-```
-
-Python:
-```
-cd python && python3 -m venv .venv && source .venv/bin/activate
-pip install -e ".[dev]"
-pytest -q
-```
-
-Postgres (optional - the 2 DB integration tests auto-skip without it):
-```
-createdb spreadforge
-psql -d spreadforge -f sql/migrations/0001_initial_schema.sql
-# DATABASE_URL in .env / the environment should point at it, e.g.
-# postgresql://postgres:<password>@127.0.0.1:5432/spreadforge
-```
-
-## Modes
-
-`DISCOVERY | MONITOR | PAPER | SHADOW | LIVE`, selected via `SPREADFORGE_MODE`.
-`LIVE` will refuse to start without both a `--confirm-live` CLI flag and a
-signed risk-limits file present (Phase 10).
+`DISCOVERY | MONITOR | PAPER | SHADOW | LIVE`, selected via
+`SPREADFORGE_MODE`. `LIVE` refuses to start without both a
+`--confirm-live` flag and a signed risk-limits file present — see
+`SPREADFORGE_RISK_LIMITS_FILE`/`SPREADFORGE_RISK_SIGNING_KEY` above.
 
 ## Secrets
 
-All secrets are environment variables only. `.env.example` documents the
-required names with placeholder values; `.env` itself is gitignored and must
-never be committed.
+All secrets are environment variables only, read from `.env`, which is
+gitignored and must never be committed. `.env.example` documents every
+name with a placeholder value.
