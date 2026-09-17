@@ -1966,13 +1966,19 @@ dependencies = [
 name = "spreadforge-recon"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "chrono",
+ "hmac",
  "reqwest",
+ "rust_decimal",
+ "rust_decimal_macros",
  "serde",
  "serde_json",
+ "sha2",
  "spreadforge-common",
  "spreadforge-risk",
  "sqlx",
+ "thiserror 2.0.20",
  "tokio",
  "tracing",
 ]

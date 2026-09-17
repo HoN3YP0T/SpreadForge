@@ -1,7 +1,17 @@
-//! spreadforge-recon: scaffold placeholder, implemented in its target phase.
+//! Reconciliation: periodic authenticated REST reads against exchange-
+//! reported orders/trades, merged with local state built from the user WS
+//! fill stream. On any mismatch, exchange state wins and local state is
+//! corrected - never the reverse. Every correction is logged.
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn crate_compiles() {}
-}
+pub mod auth;
+pub mod client;
+pub mod local_state;
+pub mod positions;
+pub mod reconcile;
+pub mod wire;
+
+pub use auth::{sign_request, ApiCreds, L2Headers};
+pub use client::ReconClient;
+pub use local_state::LocalSnapshot;
+pub use positions::derive_positions_from_trades;
+pub use reconcile::{apply_corrections, reconcile, Correction, ReconciliationReport};

@@ -102,7 +102,21 @@ sql/migrations/  Postgres schema (opportunities, orders, fills, P&L, latency)
       LEG1 entry. Nothing clears a trip automatically - `reset_global`/
       `reset_token` require an explicit operator + reason, both logged.
       23 new tests (99 total in the workspace).
-- [ ] Phase 7 — Reconciliation
+- [x] **Phase 7** — Reconciliation (`recon/`): `auth.rs` implements L2
+      HMAC-SHA256 request signing (only needs `hmac`/`sha2`/`base64`, not
+      wallet/EIP-712 signing, so this was buildable now) - self-consistent
+      and tested for determinism/uniqueness, but NOT verified against a real
+      Polymarket server response (no authenticated call was made against
+      production - see `docs/polymarket-api-notes.md`). `client.rs` reads
+      `GET /data/orders` and `GET /data/trades`; `positions.rs` derives net
+      positions from settled trades (the dedicated positions endpoint's
+      schema couldn't be confirmed - documented, not guessed).
+      `reconcile.rs::reconcile` is a pure diff between local state and
+      exchange-reported orders/positions, and `apply_corrections` always
+      overwrites local with the exchange's value, logging every correction
+      via `tracing::warn` - explicit test proves local state ends up
+      matching the exchange exactly (not a blend) and a second reconcile
+      pass comes back clean. 18 new tests (117 total in the workspace).
 - [ ] Phase 8 — Cold path Postgres + Python jobs
 - [ ] Phase 9 — Capital scaling pure function
 - [ ] Phase 10 — Modes + LIVE gating
