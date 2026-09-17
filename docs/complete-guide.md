@@ -485,12 +485,18 @@ cargo run -p hotpath --bin hotpath -- \
 Both `--confirm-live` **and** a validly signed risk-limits file are
 required together — either alone refuses to start, a tampered file
 refuses to start, and a file signed with the wrong key refuses to start.
-There is no way to reach LIVE mode by accident. See Section 6 for the
-full checklist.
+There is no way to reach LIVE mode by accident. For exactly how to
+produce that signed file (there's a small utility for it now,
+`rust/risk/examples/sign.rs`), see `docs/configuration-guide.md` Section
+4. See Section 6 below for the full pre-flight checklist.
 
 ---
 
 ## 5. Credentials & config, mapped to what actually needs them
+
+For the precise version of this table - exactly which file each key
+goes in, which ones don't actually do anything yet, and full database
+setup - see `docs/configuration-guide.md`.
 
 | You want to... | You need |
 |---|---|

@@ -393,6 +393,10 @@ docs/             → detailed build history and design notes
   and the complete step-by-step plan for wiring this up to actually scan
   the market and trade (what to build, in what order, and what's needed
   for each mode)
+- **`docs/configuration-guide.md`** — the exact reference: which file
+  every key/setting actually goes in (and which ones don't do anything
+  yet), full database setup, how to produce a signed risk-limits file,
+  and a quick index of where to toggle every setting
 - `docs/phase-build-log.md` — the detailed, phase-by-phase build log for
   the trading-engine pieces (Rust hot path + Python cold path)
 - `docs/dashboard-extension-plan.md` — the full, detailed build log for

@@ -1,0 +1,271 @@
+# Configuration & Setup Reference
+
+**Exactly** where every key/setting goes, which file actually reads it,
+and how to set up the database — checked against the real code, not
+described from memory. Where something is documented as an env var but
+nothing actually reads it yet, that's called out explicitly rather than
+left for you to discover the hard way.
+
+This is the detailed reference. For what each feature *does*, see
+`docs/complete-guide.md`. For a quick start, see the main `README.md`.
+
+---
+
+## 1. The one thing to understand first: where `.env` actually gets read from
+
+There is **one** `.env.example` at the repo root, but the four different
+programs that make up this project **do not all load it the same way**:
+
+| Program | How it reads env vars |
+|---|---|
+| `dashboard-bridge` (Rust) | **Real process environment only.** No file is ever auto-loaded. |
+| `hotpath` (Rust) | Same — real process environment only. |
+| `python/spreadforge/...` (discovery, backtest, analytics, optimizer) | Auto-loads a file at **`python/.env`** specifically (hardcoded path), if it exists — *not* the repo root |
+| `dashboard-api` (Python/FastAPI) | Auto-loads the nearest `.env` walking **up from wherever you launched it**, e.g. if you `cd dashboard-api` first, it'll find repo-root `.env` |
+| `frontend` (Vite) | Only reads `frontend/.env` / `frontend/.env.local` — **never** the repo-root `.env` |
+
+Because of that inconsistency, **the one method guaranteed to work for
+every single one of them** is: put your real values in one `.env` file
+at the repo root, then load it into your shell **before** starting
+anything, in the same terminal:
+
+```bash
+cd /path/to/SpreadForge
+cp .env.example .env
+# edit .env with a real editor now, then:
+set -a
+source .env
+set +a
+```
+
+Do this once per terminal session, then every command below (Rust,
+Python, and `npm run dev`) will see the real values — including the
+frontend, since Vite gives real shell-exported `VITE_...` variables
+priority over anything in a `.env` file.
+
+If you'd rather not re-export every terminal session, the per-component
+alternative is: copy the relevant values into `python/.env` (for the
+Python research tools) and `frontend/.env.local` (for the web UI) as
+well — `frontend/.env.example` already exists as a template for that
+one.
+
+---
+
+## 2. Every key: which file, what it's for, does it actually do anything yet
+
+### 2.1 Required today
+
+| Key | Goes in | What it does |
+|---|---|---|
+| `DATABASE_URL` | root `.env` (exported), or `python/.env` for the research tools, or passed directly on the `uvicorn`/`dashboard-bridge` command line | Postgres connection string. Read by `dashboard-api`, `dashboard-bridge` (for audit persistence, optional there), and `python/spreadforge/common/db.py` (backtest/analytics/optimizer). Format: `postgresql://USER:PASSWORD@HOST:PORT/DBNAME` |
+
+### 2.2 Optional, have working defaults (only set these to change the default)
+
+| Key | Goes in | Default | What it does |
+|---|---|---|---|
+| `DASHBOARD_BRIDGE_BIND_ADDR` | shell env, or `--bind-addr` flag | `127.0.0.1:8100` | Where the Rust bridge listens. Refuses anything non-loopback. |
+| `DASHBOARD_API_BIND_HOST` | shell env | `127.0.0.1` | Where the Python API listens. Refuses anything non-loopback. |
+| `DASHBOARD_API_BIND_PORT` | shell env | `8000` | Same, the port. |
+| `DASHBOARD_BRIDGE_URL` | shell env | `http://127.0.0.1:8100` | How `dashboard-api` finds `dashboard-bridge`. |
+| `DASHBOARD_BRIDGE_WS_URL` | shell env | `ws://127.0.0.1:8100/ws/events` | Same, for the live event stream. |
+| `VITE_DASHBOARD_API_URL` | **`frontend/.env.local`** (or exported `VITE_...` shell var — see Section 1) | `http://127.0.0.1:8000` | How the webpage finds `dashboard-api`. |
+| `VITE_DASHBOARD_WS_URL` | **`frontend/.env.local`** | `ws://127.0.0.1:8000/ws/events` | Same, for live updates. |
+| `SPREADFORGE_MODE` | shell env, or `--mode` flag on `hotpath` | `discovery` | See `docs/complete-guide.md` Section 2.9 |
+
+### 2.3 Needed once you build real signing / go toward LIVE trading (see `docs/complete-guide.md` Section 4)
+
+| Key | Goes in | What it does |
+|---|---|---|
+| `POLYMARKET_WALLET_PRIVATE_KEY` | root `.env`, never committed | Your wallet's private key. Extremely sensitive. |
+| `POLYMARKET_FUNDER_ADDRESS` | root `.env` | The address holding your trading funds. |
+| `POLYMARKET_API_KEY` / `POLYMARKET_API_SECRET` / `POLYMARKET_API_PASSPHRASE` | root `.env` | Polymarket's own API credentials, used by `rust/recon`'s request signing. |
+| `POLYGON_RPC_URL` | root `.env` | Access to a Polygon node, for on-chain reads. |
+| `SPREADFORGE_RISK_LIMITS_FILE` | shell env, or `--risk-limits-file` flag | Path to a **signed** risk-limits JSON file (see Section 4 below — nothing generates this file for you yet). |
+| `SPREADFORGE_RISK_SIGNING_KEY` | shell env only, never write this to a file that gets committed | The HMAC key that produced/verifies that signature. |
+
+### 2.4 Exist in `.env.example`, but **nothing reads them yet** — don't expect these to do anything
+
+Found by checking the actual code, not assumed:
+
+| Key | What you'd expect | What actually happens today |
+|---|---|---|
+| `POLYMARKET_GAMMA_API_URL` | Change which Gamma API endpoint `discovery` calls | **Does nothing.** `discovery/__main__.py` constructs `GammaClient()` with no arguments, so it always uses the hardcoded default URL in `gamma_client.py`, regardless of this variable. |
+| `POLYMARKET_CLOB_API_URL` / `POLYMARKET_CLOB_WS_URL` | Change which CLOB endpoints the feed/recon connect to | **Not read by any Rust code.** There's no live feed process yet to consume these (see `docs/complete-guide.md` Section 4) — reserved for when the orchestrator is built. |
+| `SPREADFORGE_SECRETS_MASTER_KEY` | Encrypt account credentials at rest | **Not read anywhere in production code.** `SecretsManager::from_env` exists and is tested, but no dashboard command currently calls it — creating an account today never touches this key. Reserved for when credential storage is wired into a command. |
+| `POLYMARKET_CHAIN_ID` | Select which chain (Polygon mainnet = 137) | Informational only right now — nothing reads it. |
+
+If you want any of the first two to actually take effect, that's a small
+code change (pass `Settings.from_env()`'s values into `GammaClient(...)`,
+and thread the CLOB URLs into the orchestrator when it's built) — not
+done yet.
+
+---
+
+## 3. Database setup, in full
+
+```bash
+# 1. Make sure PostgreSQL is installed and running.
+#    (Ubuntu/Debian: sudo apt install postgresql && sudo service postgresql start)
+#    (macOS with Homebrew: brew install postgresql && brew services start postgresql)
+
+# 2. Create a database. Using your own OS user is simplest locally:
+createdb spreadforge
+
+# 3. Apply the schema, IN ORDER (0002 adds a column to a table 0001
+#    creates, so this order matters):
+psql -d spreadforge -f sql/migrations/0001_initial_schema.sql
+psql -d spreadforge -f sql/migrations/0002_dashboard_accounts.sql
+
+# 4. Point DATABASE_URL at it. If `createdb` above just worked with no
+#    username/password prompt, this is usually enough:
+export DATABASE_URL="postgresql://localhost:5432/spreadforge"
+```
+
+**If step 2 or 4 asks for a password / refuses your connection**, your
+Postgres install is using password auth instead of trusting local
+connections. Fix by creating a role with a password and using it in the
+URL instead:
+
+```bash
+sudo -u postgres psql -c "CREATE USER spreadforge WITH PASSWORD 'pick-a-real-password';"
+sudo -u postgres psql -c "CREATE DATABASE spreadforge OWNER spreadforge;"
+psql -d spreadforge -U spreadforge -f sql/migrations/0001_initial_schema.sql
+psql -d spreadforge -U spreadforge -f sql/migrations/0002_dashboard_accounts.sql
+export DATABASE_URL="postgresql://spreadforge:pick-a-real-password@localhost:5432/spreadforge"
+```
+
+**Verify it worked:**
+```bash
+psql -d spreadforge -c "\dt"
+```
+You should see 15 tables, including `opportunities`, `trades`, `accounts`,
+and `dashboard_commands`.
+
+**A separate database for automated tests** (optional, but keeps test
+data out of your real one): repeat the same steps with a different name,
+e.g. `spreadforge_test`, and point `DATABASE_URL`/`TEST_DATABASE_URL` at
+that instead when running `cargo test`/`pytest`.
+
+---
+
+## 4. Producing a signed risk-limits file
+
+This only matters once you're ready to attempt LIVE mode (Section 6 of
+`docs/complete-guide.md`) — skip this entirely for PAPER-mode use.
+
+**There was no command-line tool that did this before this guide was
+written** — the signing function (`spreadforge_risk::sign_risk_limits`)
+existed and was tested, but was previously only ever called from Rust's
+own test code. `rust/risk/examples/sign.rs` now exists specifically to
+close that gap - it's a small, offline, non-trading utility (no network
+calls, no dependency on anything else running) that writes a real signed
+file:
+
+```bash
+export SPREADFORGE_RISK_SIGNING_KEY="pick-a-real-long-random-key"
+cargo run -p spreadforge-risk --example sign -- "your-name-or-email"
+```
+
+This writes `signed_risk_limits.json` in whatever directory you ran it
+from (already covered by `.gitignore`'s `signed_risk_limits*.json`
+pattern, so it can never be accidentally committed). **Open
+`rust/risk/examples/sign.rs` and edit the `RiskLimits` values first** —
+the ones in the file are placeholders, not a recommendation; a human
+should choose every one of those numbers on purpose.
+
+Keep `SPREADFORGE_RISK_SIGNING_KEY` somewhere safe and separate from the
+file it produced — the whole point of the signature is that the file
+alone can't be forged without that key. Point
+`SPREADFORGE_RISK_LIMITS_FILE` at the resulting `signed_risk_limits.json`
+and use the **same** `SPREADFORGE_RISK_SIGNING_KEY` value when you later
+start `hotpath --mode live --confirm-live`. Verified end-to-end while
+writing this guide: a file produced this way was accepted by
+`hotpath --mode live --confirm-live`, and rejected when either the file
+was signed with a different key or the wrong key was supplied at
+startup.
+
+---
+
+## 5. Where to toggle each setting — quick index
+
+| I want to... | Where |
+|---|---|
+| Switch between PAPER/DISCOVERY/MONITOR/SHADOW/LIVE | `SPREADFORGE_MODE` env var, or `hotpath --mode ...` flag |
+| Change a specific account's own risk limits | Dashboard → Accounts panel → "Set Limits" (capped by the platform-wide ceiling, see below) |
+| Change the platform-wide ceiling every account's limits are capped by | `rust/dashboard-bridge/src/main.rs::default_ceilings()`, or supply a real signed risk-limits file via `SPREADFORGE_RISK_LIMITS_FILE` (Section 4) |
+| Change strategy thresholds (min edge, max slippage, etc.) live | Dashboard → Core Performance panel → "Strategy Thresholds" form (applies instantly, no restart) |
+| Add/remove which markets are allowed to trade as a cross-market pair | Edit `python/spreadforge/validation/curated_relationships.json`, then re-run `python -m spreadforge.discovery` |
+| Restrict discovery to certain market categories | Not built — would mean editing `python/spreadforge/discovery/gamma_client.py`'s `get_all_current_markets()` to pass a `tag`/category filter (see `docs/complete-guide.md` Section 2.1) |
+| Change the fee assumption used in the net-edge math | `rust/arb/src/fees.rs::FeeSchedule` — currently only ever constructed directly in code/tests, nothing loads it from a file yet |
+| Turn dashboard command audit logging to Postgres on/off | Set (or unset) `DATABASE_URL` before starting `dashboard-bridge` — with it unset, commands still work, just aren't written to Postgres |
+| Change which address/port each service listens on | The `*_BIND_ADDR`/`*_BIND_HOST`/`*_BIND_PORT` vars in Section 2.2 above — none of them can be set to a non-loopback address, on purpose |
+| Change where the webpage looks for the API | `frontend/.env.local` — `VITE_DASHBOARD_API_URL` / `VITE_DASHBOARD_WS_URL` |
+| Trip or reset the kill switch | Dashboard → Status bar (global) or Accounts panel (per account) — never a config file, always an audited live action |
+| Split capital across accounts | Dashboard → Accounts panel → capital allocation controls (manual amounts, or "Allocate Automatically") |
+
+---
+
+## 6. Making it actually watch the market live (not just the dashboard)
+
+Everything in Sections 1-5 gets the **dashboard and its database**
+running correctly. That's necessary but not sufficient — on its own it
+does **not** make the strategy watch real prices or detect real
+opportunities. That's a separate, currently-missing piece, and no
+setting or config file turns it on because it hasn't been built yet.
+This section is the short version of exactly what "it" is; the full
+step-by-step build plan (with real function names, in the right order)
+is `docs/complete-guide.md` Section 4 — read that section before
+starting, this is just the summary:
+
+1. `rust/bin/hotpath` today only checks which mode you asked for and
+   enforces the LIVE-mode gate — it does not connect to Polymarket, load
+   any markets, or run any strategy logic. Confirm this yourself:
+   ```bash
+   cargo run -p hotpath --bin hotpath -- --mode paper
+   ```
+   This exits almost immediately after printing one line — that's the
+   entire current behavior of "running the strategy" today, regardless
+   of mode.
+2. To make it actually scan the market, someone has to write the missing
+   orchestration loop inside that binary: load a relationships file →
+   start the live price feed → recheck relationships as prices move →
+   run the risk gate → drive the trade state machine → periodically
+   reconcile. Every one of those pieces already exists and is tested
+   individually (see `docs/complete-guide.md` Sections 2.1-2.8) — none of
+   them are wired together yet.
+3. **The safe, recommended first target**: build just enough of that loop
+   to run in `PAPER` mode with the existing `PaperGateway` (simulated
+   fills against the real live order book). This needs **no real
+   credentials, no signed-order gateway, and no new dependency** — see
+   `docs/complete-guide.md` Section 4.3. That's genuinely the fastest
+   path to "watching the live market for real."
+4. Only real ("LIVE") trades need the one piece that's actually missing
+   from the codebase entirely: a gateway that signs and submits a real
+   order (`docs/complete-guide.md` Section 4.4).
+
+If you want this loop built, say so explicitly — it's real new Rust code
+(not a config change), belongs in `rust/bin/hotpath/src/main.rs`, and is
+worth treating as its own task rather than folding into a docs request.
+
+---
+
+## 7. Sanity-check everything is wired correctly
+
+```bash
+# Database
+psql -d spreadforge -c "\dt"                      # should list 15 tables
+
+# Rust bridge (after `cargo run -p spreadforge-dashboard-bridge --bin dashboard-bridge`)
+curl -s localhost:8100/health                      # "ok"
+curl -s localhost:8100/state                        # a JSON snapshot
+
+# Python API (after starting uvicorn)
+curl -s localhost:8000/health                        # {"api":true,"bridge":true}
+
+# Frontend (after `npm run dev`)
+# open http://127.0.0.1:5173 - the status bar's dot should be green ("live")
+```
+
+If `dashboard-api`'s health check shows `"bridge":false`, it started
+before the Rust bridge, or `DASHBOARD_BRIDGE_URL` doesn't match where the
+bridge is actually listening — check Section 2.2.
