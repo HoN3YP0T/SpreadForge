@@ -1,0 +1,24 @@
+[package]
+name = "spreadforge-accounts"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+spreadforge-common.workspace = true
+spreadforge-risk.workspace = true
+spreadforge-events.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rust_decimal.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+aes-gcm.workspace = true
+base64.workspace = true
+rand.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+rust_decimal_macros.workspace = true

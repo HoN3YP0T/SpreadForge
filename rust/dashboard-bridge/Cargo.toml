@@ -1,0 +1,21 @@
+[package]
+name = "spreadforge-dashboard-bridge"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "dashboard-bridge"
+path = "src/main.rs"
+
+[dependencies]
+spreadforge-common.workspace = true
+spreadforge-events.workspace = true
+spreadforge-accounts.workspace = true
+spreadforge-risk.workspace = true
+tokio.workspace = true
+axum.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
