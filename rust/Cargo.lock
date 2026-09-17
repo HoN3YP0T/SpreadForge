@@ -2151,6 +2151,7 @@ dependencies = [
  "spreadforge-events",
  "spreadforge-risk",
  "tokio",
+ "tokio-tungstenite",
  "tracing",
  "tracing-subscriber",
  "uuid",

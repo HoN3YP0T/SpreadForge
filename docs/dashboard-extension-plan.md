@@ -213,11 +213,39 @@ each step lands so a new session can resume without re-deriving context.
       command stack and watched the Alerts bar go from "No active alerts"
       to "1 critical" to an expanded "Kill Switch Tripped" row, purely
       from the live WS event, zero console errors.
-- [ ] **Step 9 - Tests**: allocator/account-isolation unit tests (already
-      substantially covered in Steps 1-2's own test suites - revisit for
-      completeness), a hard-limit-rejection integration test hitting the
-      real HTTP endpoint, a secret-exposure grep test over serialized
-      dashboard payloads, and a live-data one-bus-round-trip test.
+- [x] **Step 9 - Tests.** All four kinds the plan called for, in
+      `rust/dashboard-bridge/tests/` (a `tests/common/mod.rs` helper spins
+      up the *real* `server::build_router` on an ephemeral loopback port
+      via `axum::serve` + `TcpListener`, exactly like `main.rs` - these are
+      black-box tests over actual HTTP/WS traffic, not in-process handler
+      calls):
+      - **Allocator/account-isolation unit tests**: already substantially
+        covered - `rust/accounts/src/allocator.rs` (12 tests),
+        `model.rs` (4 cross-account isolation tests), `secrets.rs` (7
+        tests) from Steps 1-2. No gaps found on review; nothing added.
+      - **Hard-limit-rejection integration test** (`http_integration.rs`,
+        3 tests): a real `reqwest` POST with an over-ceiling
+        `AccountSetLimits` gets a 200 with `accepted: false` and the exact
+        `"max_order_size ... exceeds platform ceiling ..."` reason, then a
+        follow-up `GET /state` confirms the rejected value was never
+        applied - not just that the response said no.
+      - **Secret-exposure grep test** (`secret_exposure.rs`, 3 tests):
+        greps the literal HTTP response bodies of `AccountCreate`,
+        `GET /state`, and a rejected command for
+        `api_key`/`api_secret`/`api_passphrase`/`ciphertext`/`nonce`/
+        `master_key` - a black-box net over the whole HTTP surface,
+        complementary to the existing in-process checks in
+        `secrets.rs`/`snapshot.rs`.
+      - **Live-data one-bus-round-trip test** (`ws_round_trip.rs`, 2
+        tests): connects a real `tokio-tungstenite` client (already
+        resolved transitively via axum's `ws` feature - `Cargo.lock`
+        gained exactly one line promoting it to a direct dev-dependency,
+        no new crate) to `GET /ws/events` over actual loopback TCP, then
+        proves an event published directly on `state.bus` - and
+        separately, one triggered by a real `POST /command` - arrives as
+        the identical parseable JSON on the socket.
+      Full workspace: 231 tests passing (was 223), `cargo clippy
+      --all-targets` clean.
 
 ## Running what exists so far
 
