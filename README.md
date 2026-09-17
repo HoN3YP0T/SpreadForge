@@ -37,7 +37,11 @@ sql/migrations/  Postgres schema (opportunities, orders, fills, P&L, latency)
 - [x] **Phase 1** — repo scaffold: Rust workspace + Python package compile/import
       and their placeholder tests pass. Config is env-var based
       (`.env.example` has placeholder names only).
-- [ ] Phase 2 — Python discovery + relationship validation
+- [x] **Phase 2** — Python discovery (Gamma API client) + relationship
+      validation (`YES_NO_COMPLEMENT`/`MULTI_OUTCOME_EXHAUSTIVE` structural,
+      `VERIFIED_EQUIVALENT`/`VERIFIED_CONDITIONAL` human-curated only, text
+      similarity never auto-validates) + versioned config writer. See
+      `docs/polymarket-api-notes.md` for verified vs. unverified API details.
 - [ ] Phase 3 — Rust book state + feed
 - [ ] Phase 4 — Rust arb detection
 - [ ] Phase 5 — Rust execution state machine
