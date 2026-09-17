@@ -124,6 +124,101 @@ without ever weakening those safety checks:
 
 ---
 
+## Which markets does it scan? Can I choose?
+
+**Today, if you ran the discovery step, it would look at every single
+active market on Polymarket** — sports, politics, crypto, everything.
+There's no "only watch sports" switch yet. Here's exactly how it decides
+what's tradable:
+
+1. **Every market's own YES vs. NO** — automatic, for literally every
+   active market. If "Team A wins?" exists, its YES and NO sides are
+   always a valid pair by construction (only one can ever resolve true),
+   so this needs no review.
+2. **Groups of markets that are mutually exclusive by design** — e.g.
+   "Which team wins the championship?" split into one market per team.
+   Automatic *only* when Polymarket itself has already grouped them
+   on-chain as mutually-exclusive-and-exhaustive — never guessed from
+   the market names.
+3. **Two separately-listed markets that are secretly the same bet** —
+   **never automatic**, on purpose, even if the two markets' wording
+   looks identical. This is the one place a human actually has to
+   approve something: add an entry to
+   `python/spreadforge/validation/curated_relationships.json` naming the
+   two exact markets, who checked them, and why. Nothing else can ever
+   turn this on for a pair of markets — that's a deliberate safety rule,
+   not a missing feature.
+
+To see what it would currently find (this only reads public data, it
+doesn't trade anything):
+```bash
+cd python && python3 -m venv .venv && source .venv/bin/activate
+pip install -e ".[dev]"
+python -m spreadforge.discovery --out-dir config/relationships
+```
+This writes `config/relationships/relationships-latest.json` — a list of
+everything it found and whether each one is `TRADABLE` or
+`NEEDS_REVIEW`.
+
+**Restricting it to specific markets/categories isn't built yet.**
+Polymarket's API does support filtering by category, so this would mean
+adding a filter into `python/spreadforge/discovery/gamma_client.py`'s
+`get_all_current_markets()` (e.g. only pull `tag=politics`) — a
+reasonably small, well-contained change if you want it, just not
+something that exists today.
+
+## How to actually wire this up live
+
+This is the big one, and the most important thing to understand: **right
+now, nothing continuously watches the market.** `rust/bin/hotpath` — the
+one binary meant to run the whole thing — currently only does mode
+selection and the LIVE-mode safety check (Phase 10). It does not yet
+connect the pieces described above into one running loop. Building that
+loop is the single largest piece of work left in this project. Here's
+exactly what it needs, in order:
+
+1. **Load a relationships file** (the JSON `discovery` produces above)
+   at startup and build a `spreadforge_arb::RelationshipIndex` from it.
+2. **Start the live price feed** (`spreadforge_feed::FeedEngine`),
+   subscribed to every token mentioned in that index, so real order-book
+   updates stream in continuously.
+3. **On every price update**, call into `spreadforge_arb` to recheck
+   just the relationships touching that token (this part is fast by
+   design — it doesn't rescan everything on every tick).
+4. **When it finds something profitable**, run it through
+   `spreadforge_risk::pre_trade_check` first — this is the hard safety
+   gate and it cannot be skipped.
+5. **If it passes**, drive it through `spreadforge_execution`'s state
+   machine to actually place the (two-legged) trade.
+6. **Periodically double-check** against what Polymarket itself reports
+   (`spreadforge_recon`), to catch any drift between what we think
+   happened and what actually did.
+
+**The good news:** steps 1-4 need nothing new — they're what "PAPER
+mode" is for, and step 5 already has a `PaperGateway` that simulates
+fills against the real live order book without ever placing a real
+order or touching real money. So **you can get "live scanning against
+real market data, with fake trades" without building order-signing at
+all.** Just steps 1-4 (plus wiring step 5's existing `PaperGateway`) into
+one running loop gets you that.
+
+**What genuinely doesn't exist yet, and is needed only for real ("LIVE")
+trades:** a gateway that actually signs and submits a real order to
+Polymarket. That needs wallet-signing (EIP-712/secp256k1), which this
+project has never been asked to add as a dependency — a deliberate,
+still-open decision, not an oversight.
+
+One more nice thing: once this loop exists, **the dashboard needs no
+extra work to show it live** — the `emit.rs` wrappers described in
+`docs/dashboard-extension-plan.md` are already sitting there, ready to
+publish every book update, opportunity, risk check, and trade step onto
+the live event bus the moment something actually produces them.
+
+If you want this built, it's a genuinely large, well-scoped next step —
+worth its own conversation rather than a quick add-on.
+
+---
+
 ## Tech stack
 
 | Piece | Technology |
