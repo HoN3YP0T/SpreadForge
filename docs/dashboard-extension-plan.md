@@ -79,7 +79,34 @@ each step lands so a new session can resume without re-deriving context.
         in code, not just convention).
       - [ ] Command audit persistence to `dashboard_commands` (currently
         `tracing`-logged only; Postgres write-through not yet wired).
-      - [ ] 4f: FastAPI `dashboard-api/` orchestration layer - not started.
+      - [x] 4f: `dashboard-api/` (Python/FastAPI) - `BridgeClient`
+        (`bridge_client.py`) is the only way this service talks to Rust
+        state: `POST /command` to the bridge and a `websockets` subscription
+        to its `GET /ws/events`, no direct Postgres write and no in-process
+        call into any Rust crate. `main.py` exposes `POST /api/command`
+        (validates request *shape* with pydantic, forwards to the bridge,
+        returns its `accepted`/`reason`/`account_id` verbatim - a rejected
+        command is a normal 200, only bridge-unreachable is a 502),
+        `GET /ws/events` (a pass-through relay of the bridge's event stream
+        to the browser, satisfying Step 5's "no polling" requirement early),
+        and three read-only `GET /api/analytics/*` routes that call
+        `python/spreadforge/analytics/metrics.py` directly against Postgres
+        (same functions the backtester/optimizer already use, so dashboard
+        figures can't drift from the rest of the system).
+        `config.py` mirrors the bridge's loopback-only enforcement in code
+        (`DASHBOARD_API_BIND_HOST` must be `127.0.0.1`/`localhost`/`::1` or
+        startup raises). 16 tests (`dashboard-api/tests/`): bridge-client
+        HTTP mocking via `respx`, loopback-host enforcement, and
+        `TestClient`-driven route tests covering forwarded acceptance,
+        forwarded rejection-with-reason (not an HTTP error), 502 on bridge
+        unreachable, and the three analytics routes against a real local
+        Postgres. Verified live end-to-end beyond the test suite: ran the
+        compiled `dashboard-bridge` binary and `uvicorn` together, issued
+        `AccountCreate` and `GlobalKillSwitch` through
+        `http://127.0.0.1:8000/api/command`, and confirmed the resulting
+        `KillSwitchTriggered` event arrived over a real WebSocket connected
+        to `ws://127.0.0.1:8000/ws/events` - a real bus event crossing
+        Rust -> bridge -> FastAPI -> browser-side socket, not a mocked one.
 - [ ] **Step 5 - Live state push** (WS fan-out from bridge through FastAPI
       to browser clients, no polling).
 - [ ] **Step 6 - Frontend** (React+TS+Vite dark terminal UI, 6 panels).
@@ -102,6 +129,25 @@ curl -s localhost:8100/health
 curl -s -X POST localhost:8100/command -H 'content-type: application/json' \
   -d '{"actor":"you","command":{"type":"Start"}}'
 ```
+
+```
+cd dashboard-api && pip install -e ".[dev]"
+pytest   # needs DATABASE_URL pointed at a Postgres with sql/migrations applied
+
+# with dashboard-bridge already running on 127.0.0.1:8100:
+DATABASE_URL=postgresql://user:pass@localhost:5432/spreadforge \
+  uvicorn spreadforge_dashboard_api.main:app --host 127.0.0.1 --port 8000
+curl -s localhost:8000/health   # {"api":true,"bridge":true}
+curl -s -X POST localhost:8000/api/command -H 'content-type: application/json' \
+  -d '{"actor":"you","command":{"type":"AccountCreate","label":"desk-1","mode":"PAPER","capital_allocation":"1000"}}'
+curl -s localhost:8000/api/analytics/summary
+# ws://localhost:8000/ws/events relays the bridge's bus events live
+```
+
+Note the `DashboardCommand` enum's exact serde encoding matters when
+building request bodies by hand: enum-tagged variants like `AccountMode`
+serialize as `PAPER`/`LIVE` (uppercase, `#[serde(rename_all = "UPPERCASE")]`
+in `rust/accounts/src/model.rs`), not `Paper`/`Live`.
 
 ## Known gaps / honest limitations to revisit
 

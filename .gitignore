@@ -12,6 +12,9 @@ signed_risk_limits*.json
 python/.venv/
 python/**/__pycache__/
 python/**/*.egg-info/
+dashboard-api/**/__pycache__/
+dashboard-api/**/*.egg-info/
+dashboard-api/.pytest_cache/
 python/.pytest_cache/
 *.pyc
 
