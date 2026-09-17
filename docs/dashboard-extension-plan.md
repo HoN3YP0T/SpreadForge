@@ -133,9 +133,43 @@ each step lands so a new session can resume without re-deriving context.
         bridge-unreachable). Verified live: `curl localhost:8100/state`
         and `curl localhost:8000/api/state` both reflect an account
         created through the full command stack in the same run.
-- [ ] **Step 6 - Frontend** (React+TS+Vite dark terminal UI, 6 panels).
-- [ ] **Step 7 - Controls wired to the Dashboard API** (frontend calls the
-      same command endpoint every time).
+- [x] **Step 6 - Frontend** (`frontend/`, React + TypeScript + Vite, no
+      state-management or charting dependencies - `npm create vite --
+      --template react-ts` scaffold, hand-rolled dark theme in
+      `src/styles/theme.css`). Six panels: top status bar
+      (`StatusBar.tsx`: connection dot, trading status controls, live-mode
+      lock badge, global kill switch trip/reset, command version, clock),
+      Core Performance (`CorePerformancePanel.tsx`: analytics summary
+      tiles + daily P&L bars + strategy threshold form), Opportunity
+      Scanner, Live Execution (+ Cancel/EmergencyHedge/EmergencyUnwind),
+      Order Book, Accounts (create/enable/disable/mode/limits/kill-switch
+      reset + manual/automatic capital allocation). `src/types.ts` mirrors
+      the Rust/Python wire types field-for-field (decimals as strings,
+      matching rust_decimal's serde behavior). `src/state/reducer.ts`
+      applies every bus event to a single `DashboardState`; `Fill` events
+      optimistically adjust the affected account's displayed cash/position
+      (explicitly documented as non-authoritative, since no orchestrator
+      writes fills back into `AccountContext.balances` yet - the next
+      `/api/state` refresh is the source of truth).
+- [x] **Step 7 - Controls wired to the Dashboard API.** Built together with
+      Step 6: every button/form in the frontend goes through
+      `src/state/useCommand.ts` -> `src/api/client.ts::postCommand` ->
+      `dashboard-api`'s `POST /api/command` -> the bridge's
+      `POST /command`. A command's `accepted`/`reason` is always shown
+      verbatim (e.g. the exact "`{field} exceeds platform ceiling`"
+      message), never assumed. Since most mutation commands (account
+      create/enable/disable/mode/limits, capital allocation, strategy
+      thresholds) have no corresponding bus event yet, every successful
+      mutation triggers one `refreshSnapshot()` call (`GET /api/state`) -
+      explicitly action-triggered, never a polling timer.
+      Verified live end-to-end with a headless-Chromium smoke test against
+      the real compiled `dashboard-bridge` + `uvicorn` + `vite dev`: typed
+      a kill-switch reason and clicked "Trip All" -> banner and both
+      account cards flipped to "KILL SWITCH" purely from a live WS event,
+      no page reload; clicked "Reset All" -> banner cleared the same way;
+      submitted an over-ceiling `Set Limits` value -> the bridge's exact
+      rejection reason rendered in the UI. Zero browser console errors in
+      any of these runs.
 - [ ] **Step 8 - Alerts** (derived from bus events).
 - [ ] **Step 9 - Tests**: allocator/account-isolation unit tests (already
       substantially covered in Steps 1-2's own test suites - revisit for
@@ -169,6 +203,12 @@ curl -s localhost:8000/api/analytics/summary
 # ws://localhost:8000/ws/events relays the bridge's bus events live
 ```
 
+```
+cd frontend && npm install
+npm run dev   # http://127.0.0.1:5173, expects dashboard-api on 127.0.0.1:8000
+npm run build && npm run lint
+```
+
 Note the `DashboardCommand` enum's exact serde encoding matters when
 building request bodies by hand: enum-tagged variants like `AccountMode`
 serialize as `PAPER`/`LIVE` (uppercase, `#[serde(rename_all = "UPPERCASE")]`
@@ -186,6 +226,13 @@ in `rust/accounts/src/model.rs`), not `Paper`/`Live`.
 - Dashboard command audit currently only reaches `tracing` logs, not the
   `dashboard_commands` Postgres table the migration already defines -
   needs a DB pool wired into `BridgeState` before Step 4 is fully done.
+- The frontend's account cards apply `Fill` bus events to their displayed
+  cash/position optimistically client-side (`src/state/reducer.ts`,
+  `applyFillOptimistically`) since the bridge itself doesn't write fills
+  back into `AccountContext.balances` (no orchestrator, same gap as
+  above). This is a display convenience only, clearly commented as
+  non-authoritative - the next `refreshSnapshot()` (after any command) is
+  what actually re-syncs from the bridge's truth.
 - Fill events (with price/size) are documented as the *caller's*
   responsibility to publish at the point it observes an
   `OrderOutcome::Filled`, since `execution::Event::Leg1Filled/Leg2Filled`
