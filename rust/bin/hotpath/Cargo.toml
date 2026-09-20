@@ -16,6 +16,7 @@ spreadforge-arb.workspace = true
 spreadforge-execution.workspace = true
 spreadforge-risk.workspace = true
 spreadforge-recon.workspace = true
+spreadforge-orchestrator.workspace = true
 tokio.workspace = true
 clap.workspace = true
 tracing.workspace = true

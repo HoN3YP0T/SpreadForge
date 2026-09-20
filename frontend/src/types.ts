@@ -139,12 +139,28 @@ export interface StrategyThresholds {
   max_participation_pct: string;
 }
 
+// Live counters from the embedded PAPER-mode orchestrator loop (see
+// rust/orchestrator/src/lib.rs::run_embedded, spawned by dashboard-bridge
+// when started with --relationships-file). Stays at its all-zero,
+// running:false default when the bridge was started without that flag.
+export interface OrchestratorSnapshot {
+  running: boolean;
+  execute_enabled: boolean;
+  feed_events_processed: number;
+  opportunities_found: number;
+  trades_complete: number;
+  trades_unwound: number;
+  trades_unwind_failed: number;
+  total_realized_pnl: string;
+}
+
 export interface StateSnapshot {
   trading_status: TradingStatus;
   strategy_thresholds: StrategyThresholds;
   live_mode_unlocked: boolean;
   command_version: number;
   accounts: AccountSnapshot[];
+  orchestrator: OrchestratorSnapshot;
 }
 
 // ---- Commands (POST /api/command) -----------------------------------------

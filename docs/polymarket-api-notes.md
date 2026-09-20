@@ -58,7 +58,7 @@ revisions), `bids[]`, `asks[]`, `hash`, `timestamp`), `price_change`
 every 10s.
 
 **Correction, confirmed against a real live connection** (2026-09-20,
-while building `rust/bin/hotpath/src/orchestrator.rs` - see
+while building the orchestrator loop now in `rust/orchestrator` - see
 `docs/complete-guide.md` Section 4): the docs text above undersold how
 wrong the discriminator field actually was. A real `book` message from
 production has **`"event_type": "book"`**, not `"type": "book"` - the docs

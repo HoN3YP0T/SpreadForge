@@ -5,6 +5,19 @@
 //! submitted, no real credentials are needed, matching the "PAPER-mode
 //! live scanning" milestone in that doc.
 //!
+//! Two entry points share the same core (`execute_opportunity`):
+//! - `run()` - the standalone loop `bin/hotpath` drives: its own local
+//!   `RiskState`/`KillSwitch`, no dashboard, no bus events. Live-verified
+//!   against real Polymarket traffic (see `docs/complete-guide.md`
+//!   Section 4.1).
+//! - `run_embedded()` - the loop `dashboard-bridge` drives: trades happen
+//!   against a real dashboard account's own `AccountContext` (its risk
+//!   limits, its risk state, its kill switch, its balances), and every
+//!   opportunity/fill/rejection is published onto the shared `EventBus`
+//!   so the dashboard UI sees it live. See `record_outcome` and
+//!   `docs/dashboard-extension-plan.md`'s "Known gaps" section for what
+//!   this does and doesn't cover.
+//!
 //! Scope: only 2-leg relationships (`YES_NO_COMPLEMENT`, and any 2-leg
 //! `VERIFIED_EQUIVALENT`/`VERIFIED_CONDITIONAL`) are executable here -
 //! `spreadforge_execution`'s state machine is fundamentally a Leg1/Leg2
@@ -13,24 +26,29 @@
 //! leg count) but skipped at execution time - logged, never silently
 //! dropped.
 //!
-//! Deliberately not wired here, on purpose (see `docs/complete-guide.md`
-//! Section 4 for why): a live `EventBus` hookup to the dashboard (this is
-//! a standalone process, not run inside `dashboard-bridge`, so nothing
-//! would subscribe yet - `tracing` logs are the observability surface for
-//! now) and reconciliation (nothing to reconcile against without a real
-//! exchange connection). Both are natural follow-ups once this loop has
-//! proven itself, not part of this pass.
+//! Deliberately not wired here, on purpose: reconciliation (nothing to
+//! reconcile against without a real exchange connection - a natural
+//! follow-up once this loop has proven itself further). And within
+//! `run_embedded`, `Cancel`/`EmergencyHedge`/`EmergencyUnwind` still can't
+//! target a specific in-flight trade: every trade here is a synchronous
+//! FOK sequence that resolves (filled, rejected, or unwound) within a
+//! single opportunity-processing pass, so there is never a resting order
+//! or an open position waiting across loop iterations for a dashboard
+//! operator to act on by trade id. That's a real architectural property
+//! of this synchronous execution model, not an oversight.
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
+use spreadforge_accounts::{AccountBalances, AccountContext, AccountMode, AccountRegistry};
 use spreadforge_arb::{
     detect_relationship_opportunity, ArbParams, FeeSchedule, Opportunity, Relationship,
     RelationshipConfig, RelationshipIndex,
 };
 use spreadforge_book::BookStore;
 use spreadforge_common::{Side, Size, TokenId};
+use spreadforge_events::{AccountId, Event, EventBus};
 use spreadforge_execution::{
     Event as ExecEvent, ExecutionMachine, OrderGateway, OrderOutcome, OrderRequest, OrderType,
     PaperGateway,
@@ -42,9 +60,16 @@ use spreadforge_risk::{
 };
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use tokio::sync::RwLock;
 use uuid::Uuid;
+
+// Re-exported so a caller building a `ws_url`/`rest_url` default (`bin/hotpath`,
+// `dashboard-bridge`) doesn't need its own direct `spreadforge-feed` dependency
+// just for these two constants.
+pub use spreadforge_feed::rest::DEFAULT_CLOB_REST_URL;
+pub use spreadforge_feed::ws::DEFAULT_CLOB_WS_URL;
 
 pub struct OrchestratorConfig {
     pub relationships: RelationshipConfig,
@@ -56,6 +81,19 @@ pub struct OrchestratorConfig {
     /// `false` for `Mode::Monitor` (detect and log only, never submit an
     /// order); `true` for `Mode::Paper`/`Mode::Shadow`.
     pub execute_trades: bool,
+}
+
+/// `dashboard-bridge`'s equivalent of `OrchestratorConfig` - no
+/// `risk_limits`/`execute_trades` fields, since `run_embedded` sources
+/// risk limits from whichever account it's trading (see
+/// `checkout_trading_account`) and is always gated by the caller-supplied
+/// `execute_enabled` flag instead of a fixed startup choice.
+pub struct EmbeddedConfig {
+    pub relationships: RelationshipConfig,
+    pub arb_params: ArbParams,
+    pub probe_size: Size,
+    pub ws_url: String,
+    pub rest_url: String,
 }
 
 pub fn load_relationship_config(path: &Path) -> Result<RelationshipConfig> {
@@ -114,18 +152,39 @@ pub fn default_arb_params(min_net_edge: Decimal, fee_rate_bps: u32) -> ArbParams
     }
 }
 
+/// One completed order fill, recorded at the moment `execute_opportunity`
+/// observes it - carries everything `run_embedded`'s `record_outcome`
+/// needs to publish an `Event::Fill` and apply it to an `AccountBalances`,
+/// without `execute_opportunity` itself knowing anything about the bus or
+/// an account (see the module doc comment on why that separation exists).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LegFill {
+    pub token_id: TokenId,
+    pub side: Side,
+    pub avg_price: spreadforge_common::Price,
+    pub size: Size,
+    pub total_cost: Decimal,
+    pub leg: u8,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum TradeOutcome {
     /// Both legs filled, fully hedged - the spread is locked in.
-    Complete { realized_pnl: Decimal },
+    Complete {
+        fills: Vec<LegFill>,
+        realized_pnl: Decimal,
+    },
     /// Never reached Leg1 - zero exposure at any point.
     RejectedPreTrade { reason: String },
     /// Exposure existed briefly but was successfully closed back out.
-    Unwound { realized_pnl: Decimal },
+    Unwound {
+        fills: Vec<LegFill>,
+        realized_pnl: Decimal,
+    },
     /// Exposure could not be closed out - the kill switch has been
     /// tripped as part of this outcome; a human must investigate and
     /// reset it before any new trade will be approved.
-    UnwindFailed,
+    UnwindFailed { fills: Vec<LegFill> },
 }
 
 fn bps_filled(filled: Size, target: Size) -> u32 {
@@ -143,8 +202,11 @@ fn bps_filled(filled: Size, target: Size) -> u32 {
 /// correctly, now actually wired into a runnable loop. Pure enough to
 /// unit test without any network: give it an already-populated
 /// `BookStore`. Only ever mutates the `risk_state`/`kill_switch` it's
-/// given - the same per-caller isolation guarantee used everywhere else
-/// in this project.
+/// given, and never touches an `EventBus` or an `AccountBalances` -
+/// `run_embedded`'s `record_outcome` is the only place those effects
+/// happen, from the `LegFill`s and `TradeOutcome` returned here. That
+/// separation is what keeps this function exactly as unit-testable as it
+/// was before `run_embedded` existed.
 ///
 /// Precondition: `relationship.legs.len() == 2` (callers filter for this
 /// - see the module doc comment on scope).
@@ -156,7 +218,7 @@ pub async fn execute_opportunity(
     params: &ArbParams,
     risk_state: &mut RiskState,
     kill_switch: &mut KillSwitch,
-) -> TradeOutcome {
+) -> (Uuid, TradeOutcome) {
     debug_assert_eq!(
         relationship.legs.len(),
         2,
@@ -174,6 +236,7 @@ pub async fn execute_opportunity(
     };
 
     let mut machine = ExecutionMachine::new(relationship.id.clone());
+    let trade_id = machine.id;
     machine.apply(ExecEvent::BeginValidation).unwrap();
     machine.apply(ExecEvent::ValidationPassed).unwrap();
 
@@ -189,13 +252,15 @@ pub async fn execute_opportunity(
             reason = %rejection,
             "opportunity rejected by risk gate"
         );
-        return TradeOutcome::RejectedPreTrade {
-            reason: rejection.to_string(),
-        };
+        return (
+            trade_id,
+            TradeOutcome::RejectedPreTrade {
+                reason: rejection.to_string(),
+            },
+        );
     }
     machine.apply(ExecEvent::RiskApproved).unwrap();
 
-    let trade_id = machine.id;
     risk_state.open_trade(
         trade_id,
         leg1.market_condition_id.clone(),
@@ -206,6 +271,7 @@ pub async fn execute_opportunity(
     );
 
     let gateway = PaperGateway::new(store);
+    let mut fills: Vec<LegFill> = Vec::new();
 
     let leg1_fill = gateway
         .submit_order(OrderRequest {
@@ -217,8 +283,20 @@ pub async fn execute_opportunity(
         .await;
 
     let leg1_cost = match leg1_fill {
-        OrderOutcome::Filled { total_cost, .. } => {
+        OrderOutcome::Filled {
+            avg_price,
+            filled_size,
+            total_cost,
+        } => {
             machine.apply(ExecEvent::Leg1Filled).unwrap();
+            fills.push(LegFill {
+                token_id: leg1.token_id.clone(),
+                side: Side::Buy,
+                avg_price,
+                size: filled_size,
+                total_cost,
+                leg: 1,
+            });
             total_cost
         }
         OrderOutcome::Rejected { reason } => {
@@ -229,18 +307,22 @@ pub async fn execute_opportunity(
                 .unwrap();
             risk_state.close_trade(trade_id, Decimal::ZERO, now, 2);
             tracing::info!(relationship_id = %relationship.id, reason, "leg1 rejected, zero exposure");
-            return TradeOutcome::RejectedPreTrade { reason };
+            return (trade_id, TradeOutcome::RejectedPreTrade { reason });
         }
         OrderOutcome::TimedOut => {
             // Not reachable via the FOK order type used here (PaperGateway
             // only times out a GTC order) - handled for exhaustiveness.
             machine.apply(ExecEvent::Leg1TimedOut).unwrap();
             risk_state.close_trade(trade_id, Decimal::ZERO, now, 2);
-            return TradeOutcome::RejectedPreTrade {
-                reason: "leg1 timed out".into(),
-            };
+            return (
+                trade_id,
+                TradeOutcome::RejectedPreTrade {
+                    reason: "leg1 timed out".into(),
+                },
+            );
         }
         OrderOutcome::PartiallyFilled {
+            avg_price,
             total_cost,
             filled_size,
             ..
@@ -252,7 +334,15 @@ pub async fn execute_opportunity(
                     filled_bps_of_target: bps_filled(filled_size, opp.probe_size),
                 })
                 .unwrap();
-            return unwind(
+            fills.push(LegFill {
+                token_id: leg1.token_id.clone(),
+                side: Side::Buy,
+                avg_price,
+                size: filled_size,
+                total_cost,
+                leg: 1,
+            });
+            let outcome = unwind(
                 &mut machine,
                 &gateway,
                 &leg1.token_id,
@@ -262,8 +352,10 @@ pub async fn execute_opportunity(
                 kill_switch,
                 trade_id,
                 now,
+                &mut fills,
             )
             .await;
+            return (trade_id, outcome);
         }
     };
 
@@ -276,7 +368,7 @@ pub async fn execute_opportunity(
         detect_relationship_opportunity(relationship, store, params, opp.probe_size).is_some();
     if !still_profitable {
         machine.apply(ExecEvent::LiquidityDisappeared).unwrap();
-        return unwind(
+        let outcome = unwind(
             &mut machine,
             &gateway,
             &leg1.token_id,
@@ -286,8 +378,10 @@ pub async fn execute_opportunity(
             kill_switch,
             trade_id,
             now,
+            &mut fills,
         )
         .await;
+        return (trade_id, outcome);
     }
 
     let leg2_fill = gateway
@@ -299,13 +393,22 @@ pub async fn execute_opportunity(
         })
         .await;
 
-    match leg2_fill {
+    let outcome = match leg2_fill {
         OrderOutcome::Filled {
+            avg_price,
+            filled_size,
             total_cost: leg2_cost,
-            ..
         } => {
             machine.apply(ExecEvent::Leg2Filled).unwrap();
             machine.apply(ExecEvent::FinalizeRecorded).unwrap();
+            fills.push(LegFill {
+                token_id: leg2.token_id.clone(),
+                side: Side::Buy,
+                avg_price,
+                size: filled_size,
+                total_cost: leg2_cost,
+                leg: 2,
+            });
             let realized_pnl = opp.settlement_value_total - leg1_cost - leg2_cost - opp.fees;
             risk_state.close_trade(trade_id, realized_pnl, now, 2);
             tracing::info!(
@@ -314,7 +417,10 @@ pub async fn execute_opportunity(
                 realized_pnl = %realized_pnl,
                 "trade complete"
             );
-            TradeOutcome::Complete { realized_pnl }
+            TradeOutcome::Complete {
+                fills,
+                realized_pnl,
+            }
         }
         OrderOutcome::Rejected { reason } => {
             machine.apply(ExecEvent::Leg2Rejected { reason }).unwrap();
@@ -328,6 +434,7 @@ pub async fn execute_opportunity(
                 kill_switch,
                 trade_id,
                 now,
+                &mut fills,
             )
             .await
         }
@@ -343,6 +450,7 @@ pub async fn execute_opportunity(
                 kill_switch,
                 trade_id,
                 now,
+                &mut fills,
             )
             .await
         }
@@ -362,10 +470,12 @@ pub async fn execute_opportunity(
                 kill_switch,
                 trade_id,
                 now,
+                &mut fills,
             )
             .await
         }
-    }
+    };
+    (trade_id, outcome)
 }
 
 /// Every recovery path funnels through here: `ForceUnwind` is legal from
@@ -388,6 +498,7 @@ async fn unwind(
     kill_switch: &mut KillSwitch,
     trade_id: Uuid,
     now: DateTime<Utc>,
+    fills: &mut Vec<LegFill>,
 ) -> TradeOutcome {
     machine
         .apply(ExecEvent::ForceUnwind {
@@ -406,10 +517,19 @@ async fn unwind(
 
     match sell {
         OrderOutcome::Filled {
+            avg_price,
+            filled_size,
             total_cost: proceeds,
-            ..
         } => {
             machine.apply(ExecEvent::UnwindComplete).unwrap();
+            fills.push(LegFill {
+                token_id: unwind_token.clone(),
+                side: Side::Sell,
+                avg_price,
+                size: filled_size,
+                total_cost: proceeds,
+                leg: 1,
+            });
             let realized_pnl = proceeds - entry_cost;
             risk_state.close_trade(trade_id, realized_pnl, now, 2);
             tracing::warn!(
@@ -417,7 +537,10 @@ async fn unwind(
                 realized_pnl = %realized_pnl,
                 "trade unwound"
             );
-            TradeOutcome::Unwound { realized_pnl }
+            TradeOutcome::Unwound {
+                fills: std::mem::take(fills),
+                realized_pnl,
+            }
         }
         _ => {
             machine
@@ -438,7 +561,9 @@ async fn unwind(
                 trade_id = %trade_id,
                 "UNWIND FAILED - residual exposure, global kill switch tripped"
             );
-            TradeOutcome::UnwindFailed
+            TradeOutcome::UnwindFailed {
+                fills: std::mem::take(fills),
+            }
         }
     }
 }
@@ -448,7 +573,8 @@ async fn unwind(
 /// touching the token that changed (see `spreadforge_arb::RelationshipIndex`),
 /// running each opportunity found through the risk gate and (if
 /// `config.execute_trades`) the execution state machine. Runs until
-/// Ctrl-C.
+/// Ctrl-C. The standalone entry point `bin/hotpath` drives - no bus, no
+/// dashboard account, exactly as before `run_embedded` existed.
 pub async fn run(config: OrchestratorConfig) -> Result<()> {
     let index = RelationshipIndex::from_config(config.relationships);
     let executable = index.all().filter(|r| r.legs.len() == 2).count();
@@ -564,7 +690,7 @@ pub async fn run(config: OrchestratorConfig) -> Result<()> {
                         continue;
                     }
 
-                    let outcome = {
+                    let (_trade_id, outcome) = {
                         let store_guard = store.read().await;
                         execute_opportunity(
                             relationship,
@@ -579,15 +705,15 @@ pub async fn run(config: OrchestratorConfig) -> Result<()> {
                     };
 
                     match outcome {
-                        TradeOutcome::Complete { realized_pnl } => {
+                        TradeOutcome::Complete { realized_pnl, .. } => {
                             trades_complete += 1;
                             total_realized_pnl += realized_pnl;
                         }
-                        TradeOutcome::Unwound { realized_pnl } => {
+                        TradeOutcome::Unwound { realized_pnl, .. } => {
                             trades_unwound += 1;
                             total_realized_pnl += realized_pnl;
                         }
-                        TradeOutcome::UnwindFailed => {
+                        TradeOutcome::UnwindFailed { .. } => {
                             trades_unwind_failed += 1;
                             tracing::error!(
                                 "kill switch tripped after a failed unwind - no new trades \
@@ -602,10 +728,376 @@ pub async fn run(config: OrchestratorConfig) -> Result<()> {
     }
 }
 
+/// Live counters `dashboard-bridge` exposes on `GET /state` (see
+/// `snapshot.rs`) so an operator can see the embedded loop is actually
+/// running without needing to tail `tracing` logs. `total_realized_pnl`
+/// is behind a `Mutex` rather than an atomic since `Decimal` isn't
+/// lock-free-representable; every other counter only ever increments, so
+/// a plain `Relaxed` `AtomicU64` is enough.
+#[derive(Default)]
+pub struct OrchestratorStats {
+    pub running: AtomicBool,
+    pub feed_events_processed: AtomicU64,
+    pub opportunities_found: AtomicU64,
+    pub trades_complete: AtomicU64,
+    pub trades_unwound: AtomicU64,
+    pub trades_unwind_failed: AtomicU64,
+    total_realized_pnl: Mutex<Decimal>,
+}
+
+impl OrchestratorStats {
+    pub fn total_realized_pnl(&self) -> Decimal {
+        *self.total_realized_pnl.lock().unwrap()
+    }
+
+    fn add_realized_pnl(&self, delta: Decimal) {
+        *self.total_realized_pnl.lock().unwrap() += delta;
+    }
+}
+
+/// Picks the account `run_embedded` trades this opportunity under, and
+/// removes it from `registry` for the duration of that trade - see the
+/// module doc comment's note on why (avoiding an `.await` held across a
+/// `std::sync::MutexGuard`). "First enabled PAPER account found" is a
+/// deliberately simple selection rule: this loop does not yet support
+/// running several accounts' trades concurrently or choosing between them
+/// by strategy - see `docs/dashboard-extension-plan.md`.
+fn checkout_trading_account(registry: &Mutex<AccountRegistry>) -> Option<AccountContext> {
+    let mut reg = registry.lock().unwrap();
+    let id = reg
+        .all()
+        .find(|ctx| ctx.account.enabled && ctx.account.mode == AccountMode::Paper)
+        .map(|ctx| ctx.account.id)?;
+    reg.remove(&id)
+}
+
+fn side_str(side: Side) -> &'static str {
+    match side {
+        Side::Buy => "BUY",
+        Side::Sell => "SELL",
+    }
+}
+
+fn apply_and_publish_fill(
+    bus: &EventBus,
+    account_id: AccountId,
+    balances: &mut AccountBalances,
+    trade_id: Uuid,
+    fill: &LegFill,
+    at: DateTime<Utc>,
+) {
+    let signed_size = match fill.side {
+        Side::Buy => fill.size.raw(),
+        Side::Sell => -fill.size.raw(),
+    };
+    let cash_delta = match fill.side {
+        Side::Buy => -fill.total_cost,
+        Side::Sell => fill.total_cost,
+    };
+    balances.apply_fill(fill.token_id.clone(), signed_size, cash_delta);
+    bus.publish(Event::Fill {
+        trade_id,
+        account_id,
+        token_id: fill.token_id.clone(),
+        side: side_str(fill.side).to_string(),
+        price: fill.avg_price.to_string(),
+        size: fill.size.to_string(),
+        leg: fill.leg,
+        at,
+    });
+}
+
+/// Turns one `TradeOutcome` into the dashboard-visible record of it:
+/// applies every fill to `balances` (positions and cash move exactly as
+/// they would if this were a real account's ledger) and publishes the
+/// `RiskCheck`/`Fill`/`StateTransition`/`OpportunityRejected`/
+/// `KillSwitchTriggered` events the frontend's panels already know how to
+/// render (see `frontend/src/state/reducer.ts` - built well before this
+/// function existed to publish anything to them). One `StateTransition`
+/// per trade, summarizing found -> terminal state, rather than mirroring
+/// every internal state-machine hop - a simpler, still-honest signal.
+fn record_outcome(
+    bus: &EventBus,
+    account_id: AccountId,
+    balances: &mut AccountBalances,
+    relationship_id: String,
+    trade_id: Uuid,
+    outcome: &TradeOutcome,
+) {
+    let now = Utc::now();
+    match outcome {
+        TradeOutcome::RejectedPreTrade { reason } => {
+            bus.publish(Event::RiskCheck {
+                account_id,
+                relationship_id: relationship_id.clone(),
+                passed: false,
+                reason: Some(reason.clone()),
+                at: now,
+            });
+            bus.publish(Event::OpportunityRejected {
+                relationship_id,
+                reason: reason.clone(),
+                at: now,
+            });
+        }
+        TradeOutcome::Complete {
+            fills,
+            realized_pnl,
+        } => {
+            bus.publish(Event::RiskCheck {
+                account_id,
+                relationship_id: relationship_id.clone(),
+                passed: true,
+                reason: None,
+                at: now,
+            });
+            for fill in fills {
+                apply_and_publish_fill(bus, account_id, balances, trade_id, fill, now);
+            }
+            balances.realized_pnl_today += realized_pnl;
+            bus.publish(Event::StateTransition {
+                trade_id,
+                account_id,
+                relationship_id,
+                from: "Found".into(),
+                to: "Complete".into(),
+                event: "trade complete".into(),
+                at: now,
+            });
+        }
+        TradeOutcome::Unwound {
+            fills,
+            realized_pnl,
+        } => {
+            bus.publish(Event::RiskCheck {
+                account_id,
+                relationship_id: relationship_id.clone(),
+                passed: true,
+                reason: None,
+                at: now,
+            });
+            for fill in fills {
+                apply_and_publish_fill(bus, account_id, balances, trade_id, fill, now);
+            }
+            balances.realized_pnl_today += realized_pnl;
+            bus.publish(Event::StateTransition {
+                trade_id,
+                account_id,
+                relationship_id,
+                from: "Found".into(),
+                to: "Unwound".into(),
+                event: "unwound after failed hedge".into(),
+                at: now,
+            });
+        }
+        TradeOutcome::UnwindFailed { fills } => {
+            bus.publish(Event::RiskCheck {
+                account_id,
+                relationship_id: relationship_id.clone(),
+                passed: true,
+                reason: None,
+                at: now,
+            });
+            for fill in fills {
+                apply_and_publish_fill(bus, account_id, balances, trade_id, fill, now);
+            }
+            bus.publish(Event::StateTransition {
+                trade_id,
+                account_id,
+                relationship_id: relationship_id.clone(),
+                from: "Found".into(),
+                to: "UnwindFailed".into(),
+                event: "unwind failed - residual exposure".into(),
+                at: now,
+            });
+            bus.publish(Event::KillSwitchTriggered {
+                account_id: Some(account_id),
+                token_id: None,
+                trigger: format!("unwind failed for trade {trade_id}: residual exposure, manual intervention required"),
+                scope: "account".into(),
+                at: now,
+            });
+        }
+    }
+}
+
+/// The loop `dashboard-bridge` drives: same feed/detection core as
+/// `run()`, but every opportunity is published as `Event::OpportunityFound`
+/// (visible to any dashboard client even before `execute_enabled` allows
+/// acting on it), and - when `execute_enabled` is set and an enabled PAPER
+/// account exists - executed against that account's own risk state via
+/// `checkout_trading_account`, with the outcome recorded through
+/// `record_outcome`. Runs until its `mpsc` channel closes (the feed task
+/// exits); has no `Ctrl-C` branch of its own since it runs as a background
+/// task inside `dashboard-bridge`'s process, whose own lifetime governs
+/// this task's.
+pub async fn run_embedded(
+    config: EmbeddedConfig,
+    registry: Arc<Mutex<AccountRegistry>>,
+    bus: EventBus,
+    execute_enabled: Arc<AtomicBool>,
+    stats: Arc<OrchestratorStats>,
+) -> Result<()> {
+    let index = RelationshipIndex::from_config(config.relationships);
+    let executable = index.all().filter(|r| r.legs.len() == 2).count();
+    let skipped = index.len() - executable;
+    if skipped > 0 {
+        tracing::warn!(
+            skipped,
+            "relationships with more than 2 legs are detected but not \
+             executable by this orchestrator yet (see docs/complete-guide.md Section 4)"
+        );
+    }
+
+    let mut token_ids: Vec<TokenId> = index
+        .all()
+        .flat_map(|r| r.legs.iter().map(|l| l.token_id.clone()))
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    token_ids.sort();
+    if token_ids.is_empty() {
+        anyhow::bail!("no tokens to watch - relationships file had no TRADABLE relationships");
+    }
+    tracing::info!(
+        tradable = index.len(),
+        executable,
+        tokens = token_ids.len(),
+        "embedded orchestrator starting"
+    );
+
+    let store = Arc::new(RwLock::new(BookStore::new()));
+    let feed_cfg = FeedEngineConfig {
+        ws_url: config.ws_url.clone(),
+        rest_url: config.rest_url.clone(),
+        backoff: Default::default(),
+    };
+    let engine = FeedEngine::new(feed_cfg, store.clone());
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1024);
+    let feed_tokens = token_ids.clone();
+    tokio::spawn(async move {
+        engine.run(feed_tokens, tx).await;
+    });
+
+    stats.running.store(true, Ordering::SeqCst);
+    let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(60));
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    loop {
+        tokio::select! {
+            _ = heartbeat.tick() => {
+                tracing::info!(
+                    feed_events_processed = stats.feed_events_processed.load(Ordering::Relaxed),
+                    opportunities_found = stats.opportunities_found.load(Ordering::Relaxed),
+                    trades_complete = stats.trades_complete.load(Ordering::Relaxed),
+                    trades_unwound = stats.trades_unwound.load(Ordering::Relaxed),
+                    trades_unwind_failed = stats.trades_unwind_failed.load(Ordering::Relaxed),
+                    total_realized_pnl = %stats.total_realized_pnl(),
+                    "embedded orchestrator heartbeat"
+                );
+            }
+            maybe_event = rx.recv() => {
+                let Some(feed_event) = maybe_event else {
+                    stats.running.store(false, Ordering::SeqCst);
+                    anyhow::bail!("feed engine channel closed unexpectedly");
+                };
+                stats.feed_events_processed.fetch_add(1, Ordering::Relaxed);
+
+                let opportunities: Vec<(&Relationship, Opportunity)> = {
+                    let store_guard = store.read().await;
+                    index
+                        .relationships_for_token(&feed_event.token_id)
+                        .filter(|r| r.legs.len() == 2)
+                        .filter_map(|r| {
+                            detect_relationship_opportunity(r, &store_guard, &config.arb_params, config.probe_size)
+                                .map(|opp| (r, opp))
+                        })
+                        .collect()
+                };
+
+                for (relationship, opp) in opportunities {
+                    stats.opportunities_found.fetch_add(1, Ordering::Relaxed);
+                    let can_execute = execute_enabled.load(Ordering::SeqCst);
+                    let checked_out = if can_execute {
+                        checkout_trading_account(&registry)
+                    } else {
+                        None
+                    };
+
+                    bus.publish(Event::OpportunityFound {
+                        opportunity_id: format!("{}-{}", relationship.id, Uuid::new_v4()),
+                        relationship_id: relationship.id.clone(),
+                        account_id: checked_out.as_ref().map(|ctx| ctx.account.id),
+                        probe_size: opp.probe_size.to_string(),
+                        net_edge: opp.net_edge.to_string(),
+                        at: Utc::now(),
+                    });
+
+                    let Some(mut ctx) = checked_out else {
+                        continue;
+                    };
+                    let account_id = ctx.account.id;
+
+                    let (trade_id, outcome) = {
+                        let store_guard = store.read().await;
+                        execute_opportunity(
+                            relationship,
+                            &opp,
+                            &store_guard,
+                            &ctx.risk_limits,
+                            &config.arb_params,
+                            &mut ctx.risk_state,
+                            &mut ctx.kill_switch,
+                        )
+                        .await
+                    };
+
+                    record_outcome(
+                        &bus,
+                        account_id,
+                        &mut ctx.balances,
+                        relationship.id.clone(),
+                        trade_id,
+                        &outcome,
+                    );
+
+                    match &outcome {
+                        TradeOutcome::Complete { realized_pnl, .. } => {
+                            stats.trades_complete.fetch_add(1, Ordering::Relaxed);
+                            stats.add_realized_pnl(*realized_pnl);
+                        }
+                        TradeOutcome::Unwound { realized_pnl, .. } => {
+                            stats.trades_unwound.fetch_add(1, Ordering::Relaxed);
+                            stats.add_realized_pnl(*realized_pnl);
+                        }
+                        TradeOutcome::UnwindFailed { .. } => {
+                            stats.trades_unwind_failed.fetch_add(1, Ordering::Relaxed);
+                            tracing::error!(
+                                account_id = %account_id,
+                                "kill switch tripped after a failed unwind - no new trades for \
+                                 this account will be approved until an explicit reset"
+                            );
+                        }
+                        TradeOutcome::RejectedPreTrade { .. } => {}
+                    }
+
+                    // Put the account back - `checkout_trading_account`
+                    // removed it, so this can only fail if something else
+                    // reinserted the same id in the meantime, which never
+                    // happens (accounts are only ever added with a freshly
+                    // generated id, never re-added under an existing one).
+                    registry.lock().unwrap().add(ctx).ok();
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use rust_decimal_macros::dec;
+    use spreadforge_accounts::Account;
     use spreadforge_arb::{Relationship as Rel, RelationshipStatus, RelationshipType};
     use spreadforge_common::{FeedTimestamp, Price};
 
@@ -704,7 +1196,7 @@ mod tests {
 
         let mut risk_state = RiskState::new(Utc::now());
         let mut kill_switch = KillSwitch::new();
-        let outcome = execute_opportunity(
+        let (_trade_id, outcome) = execute_opportunity(
             &relationship,
             &opp,
             &store,
@@ -716,7 +1208,13 @@ mod tests {
         .await;
 
         match outcome {
-            TradeOutcome::Complete { realized_pnl } => assert_eq!(realized_pnl, dec!(0.5)),
+            TradeOutcome::Complete {
+                realized_pnl,
+                fills,
+            } => {
+                assert_eq!(realized_pnl, dec!(0.5));
+                assert_eq!(fills.len(), 2);
+            }
             other => panic!("expected Complete, got {other:?}"),
         }
         assert_eq!(risk_state.concurrent_trades(), 0);
@@ -740,7 +1238,7 @@ mod tests {
 
         let mut risk_state = RiskState::new(Utc::now());
         let mut kill_switch = KillSwitch::new();
-        let outcome = execute_opportunity(
+        let (_trade_id, outcome) = execute_opportunity(
             &relationship,
             &opp,
             &store,
@@ -780,7 +1278,7 @@ mod tests {
 
         let mut risk_state = RiskState::new(Utc::now());
         let mut kill_switch = KillSwitch::new();
-        let outcome = execute_opportunity(
+        let (_trade_id, outcome) = execute_opportunity(
             &relationship,
             &opp,
             &store,
@@ -818,7 +1316,7 @@ mod tests {
 
         let mut risk_state = RiskState::new(Utc::now());
         let mut kill_switch = KillSwitch::new();
-        let outcome = execute_opportunity(
+        let (_trade_id, outcome) = execute_opportunity(
             &relationship,
             &opp,
             &store,
@@ -829,7 +1327,7 @@ mod tests {
         )
         .await;
 
-        assert_eq!(outcome, TradeOutcome::UnwindFailed);
+        assert!(matches!(outcome, TradeOutcome::UnwindFailed { .. }));
         assert!(kill_switch.is_globally_tripped());
     }
 
@@ -871,5 +1369,165 @@ mod tests {
         assert_limits_eq(&loaded, &generous_limits());
 
         std::fs::remove_file(&path).ok();
+    }
+
+    fn test_account(label: &str, mode: AccountMode, enabled: bool) -> AccountContext {
+        let account = Account {
+            id: AccountId::new_v4(),
+            label: label.into(),
+            mode,
+            enabled,
+            capital_allocation: dec!(10000),
+            created_at: Utc::now(),
+        };
+        AccountContext::new(account, generous_limits(), Utc::now())
+    }
+
+    #[test]
+    fn checkout_trading_account_finds_the_first_enabled_paper_account() {
+        let registry = Mutex::new(AccountRegistry::new());
+        let disabled = test_account("disabled", AccountMode::Paper, false);
+        let live = test_account("live", AccountMode::Live, true);
+        let paper_id = {
+            let mut reg = registry.lock().unwrap();
+            reg.add(disabled).unwrap();
+            reg.add(live).unwrap();
+            let paper = test_account("paper", AccountMode::Paper, true);
+            let id = paper.account.id;
+            reg.add(paper).unwrap();
+            id
+        };
+
+        let ctx = checkout_trading_account(&registry).unwrap();
+        assert_eq!(ctx.account.id, paper_id);
+        // Checked out - no longer present in the registry until put back.
+        assert!(registry.lock().unwrap().get(&paper_id).is_none());
+    }
+
+    #[test]
+    fn checkout_trading_account_returns_none_with_no_eligible_account() {
+        let registry = Mutex::new(AccountRegistry::new());
+        registry
+            .lock()
+            .unwrap()
+            .add(test_account("disabled", AccountMode::Paper, false))
+            .unwrap();
+        registry
+            .lock()
+            .unwrap()
+            .add(test_account("live", AccountMode::Live, true))
+            .unwrap();
+
+        assert!(checkout_trading_account(&registry).is_none());
+    }
+
+    #[test]
+    fn record_outcome_on_rejection_publishes_risk_check_and_opportunity_rejected() {
+        let bus = EventBus::default();
+        let mut rx = bus.subscribe();
+        let mut balances = AccountBalances::default();
+        let account_id = AccountId::new_v4();
+
+        record_outcome(
+            &bus,
+            account_id,
+            &mut balances,
+            "rel_1".into(),
+            Uuid::new_v4(),
+            &TradeOutcome::RejectedPreTrade {
+                reason: "too big".into(),
+            },
+        );
+
+        let first = rx.try_recv().unwrap();
+        assert!(matches!(first, Event::RiskCheck { passed: false, .. }));
+        let second = rx.try_recv().unwrap();
+        assert!(matches!(second, Event::OpportunityRejected { .. }));
+        assert!(rx.try_recv().is_err());
+        // No fill occurred - balances must be untouched.
+        assert_eq!(balances.cash_balance, Decimal::ZERO);
+    }
+
+    #[test]
+    fn record_outcome_on_complete_applies_fills_and_realized_pnl_to_balances() {
+        let bus = EventBus::default();
+        let mut rx = bus.subscribe();
+        let mut balances = AccountBalances::default();
+        let account_id = AccountId::new_v4();
+        let trade_id = Uuid::new_v4();
+
+        let fills = vec![
+            LegFill {
+                token_id: TokenId::from("yes"),
+                side: Side::Buy,
+                avg_price: Price::new(dec!(0.45)).unwrap(),
+                size: Size::new(dec!(10)).unwrap(),
+                total_cost: dec!(4.5),
+                leg: 1,
+            },
+            LegFill {
+                token_id: TokenId::from("no"),
+                side: Side::Buy,
+                avg_price: Price::new(dec!(0.50)).unwrap(),
+                size: Size::new(dec!(10)).unwrap(),
+                total_cost: dec!(5.0),
+                leg: 2,
+            },
+        ];
+
+        record_outcome(
+            &bus,
+            account_id,
+            &mut balances,
+            "rel_1".into(),
+            trade_id,
+            &TradeOutcome::Complete {
+                fills,
+                realized_pnl: dec!(0.5),
+            },
+        );
+
+        assert_eq!(balances.cash_balance, dec!(-9.5)); // -4.5 - 5.0
+        assert_eq!(balances.position(&TokenId::from("yes")), dec!(10));
+        assert_eq!(balances.position(&TokenId::from("no")), dec!(10));
+        assert_eq!(balances.realized_pnl_today, dec!(0.5));
+
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            Event::RiskCheck { passed: true, .. }
+        ));
+        assert!(matches!(rx.try_recv().unwrap(), Event::Fill { leg: 1, .. }));
+        assert!(matches!(rx.try_recv().unwrap(), Event::Fill { leg: 2, .. }));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            Event::StateTransition { .. }
+        ));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn record_outcome_on_unwind_failed_trips_kill_switch_event() {
+        let bus = EventBus::default();
+        let mut rx = bus.subscribe();
+        let mut balances = AccountBalances::default();
+        let account_id = AccountId::new_v4();
+
+        record_outcome(
+            &bus,
+            account_id,
+            &mut balances,
+            "rel_1".into(),
+            Uuid::new_v4(),
+            &TradeOutcome::UnwindFailed { fills: vec![] },
+        );
+
+        let events: Vec<Event> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::KillSwitchTriggered {
+                account_id: Some(_),
+                ..
+            }
+        )));
     }
 }

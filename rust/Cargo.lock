@@ -876,6 +876,7 @@ dependencies = [
  "spreadforge-common",
  "spreadforge-execution",
  "spreadforge-feed",
+ "spreadforge-orchestrator",
  "spreadforge-recon",
  "spreadforge-risk",
  "tokio",
@@ -2153,6 +2154,7 @@ dependencies = [
  "spreadforge-accounts",
  "spreadforge-common",
  "spreadforge-events",
+ "spreadforge-orchestrator",
  "spreadforge-risk",
  "sqlx",
  "tokio",
@@ -2216,6 +2218,28 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "tracing",
+]
+
+[[package]]
+name = "spreadforge-orchestrator"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "rust_decimal",
+ "rust_decimal_macros",
+ "serde_json",
+ "spreadforge-accounts",
+ "spreadforge-arb",
+ "spreadforge-book",
+ "spreadforge-common",
+ "spreadforge-events",
+ "spreadforge-execution",
+ "spreadforge-feed",
+ "spreadforge-risk",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

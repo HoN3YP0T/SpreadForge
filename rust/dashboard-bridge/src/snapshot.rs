@@ -13,6 +13,7 @@ use serde::Serialize;
 use spreadforge_accounts::Account;
 use spreadforge_risk::RiskLimits;
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 #[derive(Debug, Serialize)]
@@ -34,6 +35,23 @@ pub struct AccountSnapshot {
     pub risk_limits: RiskLimits,
 }
 
+/// Live counters from the embedded orchestrator loop (see
+/// `spreadforge_orchestrator::OrchestratorStats`) - stays at its all-zero,
+/// `running: false` default when `dashboard-bridge` was started without
+/// `--relationships-file`, so a dashboard client can tell "no orchestrator
+/// configured" apart from "configured but currently idle."
+#[derive(Debug, Serialize)]
+pub struct OrchestratorSnapshot {
+    pub running: bool,
+    pub execute_enabled: bool,
+    pub feed_events_processed: u64,
+    pub opportunities_found: u64,
+    pub trades_complete: u64,
+    pub trades_unwound: u64,
+    pub trades_unwind_failed: u64,
+    pub total_realized_pnl: Decimal,
+}
+
 #[derive(Debug, Serialize)]
 pub struct StateSnapshot {
     pub trading_status: TradingStatus,
@@ -41,6 +59,7 @@ pub struct StateSnapshot {
     pub live_mode_unlocked: bool,
     pub command_version: u64,
     pub accounts: Vec<AccountSnapshot>,
+    pub orchestrator: OrchestratorSnapshot,
 }
 
 pub fn build_snapshot(state: &Arc<BridgeState>) -> StateSnapshot {
@@ -70,12 +89,25 @@ pub fn build_snapshot(state: &Arc<BridgeState>) -> StateSnapshot {
         .collect();
     drop(registry);
 
+    let stats = &state.orchestrator_stats;
+    let orchestrator = OrchestratorSnapshot {
+        running: stats.running.load(Ordering::SeqCst),
+        execute_enabled: state.execute_enabled.load(Ordering::SeqCst),
+        feed_events_processed: stats.feed_events_processed.load(Ordering::Relaxed),
+        opportunities_found: stats.opportunities_found.load(Ordering::Relaxed),
+        trades_complete: stats.trades_complete.load(Ordering::Relaxed),
+        trades_unwound: stats.trades_unwound.load(Ordering::Relaxed),
+        trades_unwind_failed: stats.trades_unwind_failed.load(Ordering::Relaxed),
+        total_realized_pnl: stats.total_realized_pnl(),
+    };
+
     StateSnapshot {
         trading_status: *state.trading_status.lock().unwrap(),
         strategy_thresholds: state.strategy_thresholds.lock().unwrap().clone(),
         live_mode_unlocked: state.live_mode_unlocked,
         command_version: state.current_command_version(),
         accounts,
+        orchestrator,
     }
 }
 

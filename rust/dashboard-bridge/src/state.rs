@@ -7,9 +7,10 @@
 use rust_decimal::Decimal;
 use spreadforge_accounts::AccountRegistry;
 use spreadforge_events::EventBus;
+use spreadforge_orchestrator::OrchestratorStats;
 use spreadforge_risk::RiskLimits;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
@@ -58,7 +59,13 @@ pub struct PlatformCeilings {
 }
 
 pub struct BridgeState {
-    pub registry: Mutex<AccountRegistry>,
+    /// `Arc`-wrapped (not just `Mutex`-wrapped) so `main.rs` can clone out
+    /// an independent handle to hand to the embedded orchestrator task
+    /// (`spreadforge_orchestrator::run_embedded`) without that crate
+    /// needing to depend on this one - `spreadforge-orchestrator` cannot
+    /// import `BridgeState` (this crate already depends on it), so it
+    /// only ever sees the plain `Arc<Mutex<AccountRegistry>>` underneath.
+    pub registry: Arc<Mutex<AccountRegistry>>,
     pub bus: EventBus,
     pub ceilings: PlatformCeilings,
     pub trading_status: Mutex<TradingStatus>,
@@ -72,12 +79,25 @@ pub struct BridgeState {
     /// atomically and is still `tracing`-logged regardless of whether
     /// this is set. See `server.rs::write_audit_row`.
     pub audit_pool: Option<sqlx::PgPool>,
+    /// Mirrors `trading_status == Running`, kept in lockstep by every
+    /// command that changes `trading_status` (see `command.rs`). The one
+    /// signal the embedded orchestrator reads to decide whether to act on
+    /// a detected opportunity or only publish it - a plain `AtomicBool`
+    /// rather than sharing the `TradingStatus` enum itself, since
+    /// `spreadforge-orchestrator` cannot depend on this crate for that
+    /// type without creating a dependency cycle.
+    pub execute_enabled: Arc<AtomicBool>,
+    /// Live counters from the embedded orchestrator loop (if one is
+    /// running - see `main.rs`'s `--relationships-file`), surfaced on
+    /// `GET /state` by `snapshot.rs`. Stays at its all-zero default when
+    /// no orchestrator was started.
+    pub orchestrator_stats: Arc<OrchestratorStats>,
 }
 
 impl BridgeState {
     pub fn new(bus: EventBus, ceilings: PlatformCeilings, live_mode_unlocked: bool) -> Self {
         Self {
-            registry: Mutex::new(AccountRegistry::new()),
+            registry: Arc::new(Mutex::new(AccountRegistry::new())),
             bus,
             ceilings,
             trading_status: Mutex::new(TradingStatus::Paused),
@@ -85,6 +105,8 @@ impl BridgeState {
             live_mode_unlocked,
             command_version: AtomicU64::new(0),
             audit_pool: None,
+            execute_enabled: Arc::new(AtomicBool::new(false)),
+            orchestrator_stats: Arc::new(OrchestratorStats::default()),
         }
     }
 

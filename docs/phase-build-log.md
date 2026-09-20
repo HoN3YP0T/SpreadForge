@@ -195,7 +195,9 @@ Everything above is the base system: trading-engine *pieces*, individually
 tested. The multi-account dashboard/accounts/alerts system built on top
 of it is documented separately in `docs/dashboard-extension-plan.md`.
 Those pieces were later wired into one running live loop
-(`rust/bin/hotpath/src/orchestrator.rs`, PAPER mode, verified against
-Polymarket's real production WebSocket) — see `docs/complete-guide.md`
-Section 4 for the full story; it's no longer accurate to say nothing
-connects them.
+(`rust/orchestrator`, the `spreadforge-orchestrator` crate, PAPER mode,
+verified against Polymarket's real production WebSocket) - runnable
+standalone via `bin/hotpath` or embedded directly in `dashboard-bridge`,
+trading a real dashboard account and publishing live to its event bus -
+see `docs/complete-guide.md` Section 4 for the full story; it's no longer
+accurate to say nothing connects them.

@@ -1,13 +1,17 @@
 //! hotpath: mode selection, LIVE-mode startup gating (Phase 10), and -
 //! when `--relationships-file` is given - the orchestrator loop that
 //! actually wires feed -> arb -> risk -> execution together (see
-//! `orchestrator.rs` and `docs/complete-guide.md` Section 4). Without
-//! that flag, every mode behaves exactly as before: pick a mode, enforce
-//! the LIVE gate, print one line, exit. This project never enables LIVE
-//! mode itself, and no real order gateway exists yet - LIVE mode still
-//! refuses to actually trade even once the gate passes (see below).
-
-mod orchestrator;
+//! `spreadforge_orchestrator` and `docs/complete-guide.md` Section 4).
+//! Without that flag, every mode behaves exactly as before: pick a mode,
+//! enforce the LIVE gate, print one line, exit. This project never
+//! enables LIVE mode itself, and no real order gateway exists yet - LIVE
+//! mode still refuses to actually trade even once the gate passes (see
+//! below).
+//!
+//! The orchestrator loop itself lives in the `spreadforge-orchestrator`
+//! crate, not here - `dashboard-bridge` embeds the same loop (its
+//! `run_embedded`, alongside this binary's `run`), so it's a shared
+//! library rather than code private to this binary.
 
 use std::path::PathBuf;
 
@@ -175,25 +179,26 @@ async fn main() -> anyhow::Result<()> {
         std::process::exit(1);
     }
 
-    let relationships = orchestrator::load_relationship_config(relationships_path)?;
-    let risk_limits = orchestrator::load_risk_limits(cli.risk_limits_file.as_deref())?;
-    let arb_params = orchestrator::default_arb_params(cli.min_net_edge, cli.fee_rate_bps);
+    let relationships = spreadforge_orchestrator::load_relationship_config(relationships_path)?;
+    let risk_limits = spreadforge_orchestrator::load_risk_limits(cli.risk_limits_file.as_deref())?;
+    let arb_params =
+        spreadforge_orchestrator::default_arb_params(cli.min_net_edge, cli.fee_rate_bps);
     let probe_size = spreadforge_common::Size::new(cli.probe_size)
         .map_err(|e| anyhow::anyhow!("invalid --probe-size: {e}"))?;
 
-    let config = orchestrator::OrchestratorConfig {
+    let config = spreadforge_orchestrator::OrchestratorConfig {
         relationships,
         risk_limits,
         arb_params,
         probe_size,
         ws_url: cli
             .ws_url
-            .unwrap_or_else(|| spreadforge_feed::ws::DEFAULT_CLOB_WS_URL.to_string()),
+            .unwrap_or_else(|| spreadforge_orchestrator::DEFAULT_CLOB_WS_URL.to_string()),
         rest_url: cli
             .rest_url
-            .unwrap_or_else(|| spreadforge_feed::rest::DEFAULT_CLOB_REST_URL.to_string()),
+            .unwrap_or_else(|| spreadforge_orchestrator::DEFAULT_CLOB_REST_URL.to_string()),
         execute_trades: matches!(mode, Mode::Paper | Mode::Shadow),
     };
 
-    orchestrator::run(config).await
+    spreadforge_orchestrator::run(config).await
 }

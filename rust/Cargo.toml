@@ -10,6 +10,7 @@ members = [
     "recon",
     "events",
     "accounts",
+    "orchestrator",
     "dashboard-bridge",
     "bin/hotpath",
 ]
@@ -54,6 +55,7 @@ spreadforge-risk = { path = "risk" }
 spreadforge-recon = { path = "recon" }
 spreadforge-events = { path = "events" }
 spreadforge-accounts = { path = "accounts" }
+spreadforge-orchestrator = { path = "orchestrator" }
 
 [profile.release]
 opt-level = 3

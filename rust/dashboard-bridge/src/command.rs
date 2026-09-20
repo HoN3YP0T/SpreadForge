@@ -16,6 +16,7 @@ use spreadforge_accounts::{
 use spreadforge_events::{AccountId, Event};
 use spreadforge_risk::{reset_global_emit, trip_emit, KillSwitchTrigger, RiskLimits};
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
@@ -185,22 +186,35 @@ pub fn validate_and_apply(
     match command {
         DashboardCommand::Start => {
             *state.trading_status.lock().unwrap() = TradingStatus::Running;
+            state.execute_enabled.store(true, Ordering::SeqCst);
             CommandOutcome::ok()
         }
         DashboardCommand::Pause => {
             *state.trading_status.lock().unwrap() = TradingStatus::Paused;
+            state.execute_enabled.store(false, Ordering::SeqCst);
             CommandOutcome::ok()
         }
+        // Every trade this bridge can run is a single synchronous FOK
+        // sequence (see spreadforge_orchestrator's module doc comment) -
+        // there is no notion of "existing trades may still finish" that
+        // would distinguish StopNew from Pause here, so both simply flip
+        // the same execute_enabled flag off.
         DashboardCommand::StopNew => {
             *state.trading_status.lock().unwrap() = TradingStatus::StoppedNew;
+            state.execute_enabled.store(false, Ordering::SeqCst);
             CommandOutcome::ok()
         }
         // Cancel/EmergencyHedge/EmergencyUnwind target a specific in-flight
-        // trade. There is no running orchestration loop yet to hold live
-        // trade state (bin/hotpath's pipeline wiring is out of scope per
-        // the base project's Phase 10 notes) - accepted and published as a
-        // signal any future orchestrator can act on, not silently faked as
-        // "executed."
+        // trade. A real orchestration loop now exists
+        // (spreadforge_orchestrator::run_embedded, spawned by main.rs when
+        // --relationships-file is given) and does execute against this
+        // bridge's own AccountRegistry - but every trade it runs resolves
+        // synchronously (FOK legs, checked out and back in on the same
+        // opportunity pass), so there is never a resting order or an open
+        // position sitting around across loop iterations for one of these
+        // three commands to target by trade id. Accepted and published as
+        // a signal, not silently faked as "executed" - see
+        // docs/dashboard-extension-plan.md's Known gaps.
         DashboardCommand::Cancel { trade_id } => {
             bus.publish(Event::KillSwitchTriggered {
                 account_id: None,
@@ -427,7 +441,18 @@ fn reset_one_account(
     }
 }
 
+/// Also stops the embedded orchestrator from acting on any further
+/// opportunity (`execute_enabled = false`) and reflects that in
+/// `trading_status` (`Paused`) - a global kill switch that tripped every
+/// account's own kill switch but left the orchestrator loop free to keep
+/// checking out and trading *new* accounts created after the trip would
+/// defeat the point of a *global* switch. Deliberately does not reset
+/// either back on `GlobalKillSwitchReset` (see that command's own
+/// handler) - clearing the kill condition is not the same as deciding
+/// trading should resume; an operator sends `Start` for that.
 fn trip_every_account(state: &BridgeState, reason: &str, actor: &str) {
+    *state.trading_status.lock().unwrap() = TradingStatus::Paused;
+    state.execute_enabled.store(false, Ordering::SeqCst);
     let mut registry = state.registry.lock().unwrap();
     // AccountRegistry doesn't expose values_mut() directly (its public API
     // is deliberately narrow - get/get_mut/add/remove/all), so a global

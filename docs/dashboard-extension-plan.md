@@ -359,16 +359,27 @@ in `rust/accounts/src/model.rs`), not `Paper`/`Live`.
 
 - `EmergencyHedge`/`EmergencyUnwind`/`Cancel` commands are accepted,
   logged, and published as bus signals, but still can't actually act on a
-  live trade. Update: a real orchestration loop *does* now exist
-  (`rust/bin/hotpath/src/orchestrator.rs`, PAPER mode, verified against
-  Polymarket's real production WebSocket - see `docs/complete-guide.md`
-  Section 4) - the base build's Phase 10 gap this bullet originally
-  described is closed. What's still missing is the connection *between*
-  that loop and this dashboard: `hotpath` runs as its own standalone
-  process today, with its own in-memory `RiskState`/`KillSwitch`, not
-  inside `dashboard-bridge` and not reading its `AccountRegistry` - so
-  these three commands still have no live trade on this side of the
-  bridge to act on. Documented in `command.rs`, not silently faked.
+  *specific* live trade. Update: the orchestration loop is now embedded
+  directly in `dashboard-bridge` (`spreadforge_orchestrator::run_embedded`,
+  spawned from `main.rs` when started with `--relationships-file`), reads
+  and mutates this bridge's own `AccountRegistry` (see
+  `checkout_trading_account` in `rust/orchestrator/src/lib.rs`), and
+  publishes real `OpportunityFound`/`RiskCheck`/`Fill`/`StateTransition`/
+  `KillSwitchTriggered` events onto this bridge's real `EventBus` - the
+  gap this bullet originally described (a separate standalone process with
+  no connection to the dashboard) is closed. What remains, and is a real
+  architectural property rather than an oversight: every trade this loop
+  runs is a single synchronous FOK sequence that resolves (filled,
+  rejected, or unwound) within one opportunity-processing pass - there is
+  never a resting order or an open position sitting around across loop
+  iterations for one of these three commands to target by trade id. `Start`/
+  `Pause`/`StopNew`/`GlobalKillSwitch` *do* actually gate this loop now
+  (`BridgeState.execute_enabled`, checked before every trade attempt - see
+  `command.rs`), which is the meaningful control surface a synchronous,
+  no-resting-orders design actually has. Also still scoped: only one
+  account trades at a time (the first enabled PAPER account found,
+  checked out for the duration of each trade - see
+  `checkout_trading_account`), not true concurrent multi-account trading.
 - The `accounts` table mirror `audit.rs` writes (see Step 4's audit-
   persistence entry above) is deliberately partial: only the four columns
   dashboard commands can change. `account_risk_limits`,
@@ -378,15 +389,20 @@ in `rust/accounts/src/model.rs`), not `Paper`/`Live`.
   `AccountCreate`) after a bridge restart. This exists only to satisfy
   `dashboard_commands.account_id`'s foreign key, not as account
   durability/reload.
-- The frontend's account cards apply `Fill` bus events to their displayed
-  cash/position optimistically client-side (`src/state/reducer.ts`,
-  `applyFillOptimistically`) since the bridge itself doesn't write fills
-  back into `AccountContext.balances` (no orchestrator, same gap as
-  above). This is a display convenience only, clearly commented as
-  non-authoritative - the next `refreshSnapshot()` (after any command) is
-  what actually re-syncs from the bridge's truth.
-- Fill events (with price/size) are documented as the *caller's*
-  responsibility to publish at the point it observes an
-  `OrderOutcome::Filled`, since `execution::Event::Leg1Filled/Leg2Filled`
-  carry no fill details by design - there's no code path yet that
-  actually does this (same orchestrator gap as above).
+- The frontend's account cards still apply `Fill` bus events to their
+  displayed cash/position optimistically client-side
+  (`src/state/reducer.ts`, `applyFillOptimistically`) as a fast first
+  paint - but the bridge itself *does* now write real fills back into
+  `AccountContext.balances` too (`spreadforge_orchestrator::
+  record_outcome`, called from `run_embedded` for every leg fill and
+  unwind sell), so `refreshSnapshot()` after any command re-syncs to a
+  truth that actually reflects live trading, not just dashboard commands.
+  `unrealized_pnl` is not computed by this path (stays at whatever it was,
+  usually zero) - only `realized_pnl_today`, `cash_balance`, and
+  `positions` are updated, matching the "locked-in spread is realized
+  immediately" accounting convention already used elsewhere in this
+  project (see `risk_state.close_trade`'s callers).
+- Fill events (with price/size) are now actually published: every
+  `OrderOutcome::Filled` `execute_opportunity` observes is captured as a
+  `LegFill` and turned into a real `Event::Fill` by `record_outcome` (see
+  `rust/orchestrator/src/lib.rs`) - this gap is closed.

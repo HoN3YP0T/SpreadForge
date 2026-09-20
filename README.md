@@ -24,13 +24,14 @@ with real money.
 - **The dashboard (web UI) is fully working today.** You can run it,
   create paper accounts, click every button, and watch alerts fire live.
   That part is genuinely done and tested.
-- **The strategy now genuinely watches the live market.** `hotpath
-  --mode paper` connects to Polymarket's real price feed, detects real
-  (mis)pricing, and places simulated (paper) trades against it — verified
-  against production, not a mock (see "How to actually wire this up
-  live" below). It runs as its own process, separate from the dashboard
-  for now — the dashboard's live feeds and this aren't connected to each
-  other yet.
+- **The strategy now genuinely watches the live market — and the
+  dashboard can watch it happen.** The same loop connects to Polymarket's
+  real price feed, detects real (mis)pricing, and places simulated
+  (paper) trades against it, verified against production, not a mock —
+  and can run either standalone (`hotpath --mode paper`) or embedded
+  inside the dashboard's own backend, in which case it trades against a
+  real dashboard account and shows up live in the dashboard's own feeds.
+  See "How to actually wire this up live" below.
 - **Only run this on your own computer or a private server**, reachable
   only by you (localhost or an SSH tunnel/VPN — see the deploy guide
   below). Both backend services *refuse to start* if you try to make them
@@ -78,8 +79,10 @@ If you keep these four points in mind, everything below will make sense.
 - Actually sign and place a real order on Polymarket (the market-
   scanning/paper-trading loop above is real; only the "place a real
   order" gateway is still missing)
-- Show the PAPER-mode market-scanning loop's activity on the dashboard
-  live — they're two separate processes today, not yet connected
+- Let a dashboard operator target a *specific* in-flight trade with
+  Cancel/Emergency Hedge/Emergency Unwind — every trade this system runs
+  resolves synchronously (filled, rejected, or unwound) within a single
+  pass, so there's never a resting order sitting around to act on by id
 - Let more than one person use it without them sharing the same computer
   or tunnel (no login/accounts-for-humans system yet — "accounts" in this
   project means *trading* accounts, not user logins)
@@ -208,12 +211,22 @@ deliberate, still-open decision, not an oversight. `--mode live` refuses
 to run this loop even with a relationships file, in code, until that
 exists.
 
-**Not done yet, and separate from the above:** the dashboard doesn't see
-this loop's activity live. It runs as its own standalone process today,
-not inside `dashboard-bridge`, so nothing is subscribed to publish onto.
-The `emit.rs` wrappers described in `docs/dashboard-extension-plan.md`
-already exist in every crate this loop touches, ready for whenever
-that's worth wiring up.
+**Now wired into the dashboard too.** The same loop runs embedded inside
+`dashboard-bridge` (started the same way, just point `dashboard-bridge`
+at a relationships file instead of `hotpath`):
+
+```bash
+cargo run -p spreadforge-dashboard-bridge --bin dashboard-bridge -- \
+  --relationships-file config/relationships/relationships-latest.json
+```
+
+In that mode it trades against a real account in the dashboard's own
+account registry and publishes every opportunity, fill, and rejection
+live onto the dashboard's WebSocket feed — the Opportunity Scanner and
+Live Execution panels show it happening in real time, no dashboard
+frontend changes were needed since they were already built to display
+exactly these events. The dashboard's Start/Pause/Stop New/Global Kill
+Switch controls actually gate this loop now, too.
 
 For the full explanation of exactly what the loop does, every flag it
 takes, and everything else explained in detail, see
@@ -226,7 +239,7 @@ Section 6.
 
 | Piece | Technology |
 |---|---|
-| Trading engine (not yet live-wired) | Rust |
+| Trading engine (PAPER-mode live, real order gateway not yet built) | Rust |
 | Research/backtesting/analytics | Python (pandas, SQLAlchemy) |
 | Dashboard backend bridge | Rust (axum) |
 | Dashboard API server | Python (FastAPI) |

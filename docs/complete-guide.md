@@ -261,6 +261,9 @@ A live webpage with six sections:
 1. **Status bar** — overall running/paused state, connection status,
    whether real ("LIVE") trading is even unlocked, the global kill
    switch and its reset button, a running command counter, the clock.
+   `GET /state`'s `orchestrator` block (Section 4.2a) also reports whether
+   the live PAPER-mode scanning loop is running and its live counters,
+   if the bridge was started with `--relationships-file`.
 2. **Core Performance** — the analytics numbers above, a 30-day
    profit/loss chart, and a form to adjust strategy thresholds live.
 3. **Opportunity Scanner** — a live list of every opportunity the
@@ -298,9 +301,15 @@ the moment they're true, with a plain-English message each time:
 Everything the dashboard can do goes through one single, validated,
 logged path — nothing bypasses it:
 
-- **Global**: Start, Pause, Stop New (finish existing trades but start no
-  new ones), Cancel a trade, Emergency Hedge, Emergency Unwind, trip or
-  reset the kill switch for every account at once
+- **Global**: Start, Pause, Stop New, Cancel a trade, Emergency Hedge,
+  Emergency Unwind, trip or reset the kill switch for every account at
+  once. Start/Pause/StopNew actually gate the live orchestrator loop when
+  one is running (Section 4.2a) — Stop New behaves identically to Pause
+  there, since every trade resolves synchronously within a single pass
+  rather than resting as an "existing trade" that could keep running.
+  Cancel/Emergency Hedge/Emergency Unwind are accepted, logged, and
+  published as signals, but for the same reason can't act on a specific
+  trade — see Section 4.2a for why.
 - **Per account**: create, enable/disable, switch PAPER↔LIVE, set that
   account's own risk limits (capped by the platform-wide ceiling — an
   account can never be given *more* room than the platform allows),
@@ -376,25 +385,48 @@ logged, and none of it silent.
 
 ## 4. Making it live: the complete build guide
 
-### 4.1 Status: the PAPER-mode orchestrator loop is built
+### 4.1 Status: the PAPER-mode orchestrator loop is built - and now wired into the dashboard too
 
 **This used to be the single largest missing piece in the project - it
-no longer is.** `rust/bin/hotpath` now has a real orchestration loop
-(`rust/bin/hotpath/src/orchestrator.rs`) that loads a relationships file,
-connects to Polymarket's live price feed, recomputes arbitrage on every
-real book update, runs the risk gate, and drives trades through the
-execution state machine against `PaperGateway` - exactly the plan this
-section used to describe as future work. Turn it on with:
+no longer is.** The orchestration loop now lives in its own crate,
+`rust/orchestrator` (`spreadforge_orchestrator`), so both binaries can run
+it:
 
-```bash
-cargo run -p hotpath --bin hotpath -- \
-  --mode paper \
-  --relationships-file config/relationships/relationships-latest.json
-```
+- **Standalone**, via `bin/hotpath` (`spreadforge_orchestrator::run`) -
+  loads a relationships file, connects to Polymarket's live price feed,
+  recomputes arbitrage on every real book update, runs the risk gate, and
+  drives trades through the execution state machine against
+  `PaperGateway`, with its own local, in-memory risk state. Turn it on
+  with:
 
-Without `--relationships-file`, every mode behaves exactly as it did
-before this was built (mode/LIVE-gate check only) - this flag is what
-turns the loop on, and is fully backward compatible.
+  ```bash
+  cargo run -p hotpath --bin hotpath -- \
+    --mode paper \
+    --relationships-file config/relationships/relationships-latest.json
+  ```
+
+- **Embedded in `dashboard-bridge`**, via the same crate's
+  `run_embedded`, spawned as a background task when the bridge is started
+  with the same flag:
+
+  ```bash
+  cargo run -p spreadforge-dashboard-bridge --bin dashboard-bridge -- \
+    --relationships-file config/relationships/relationships-latest.json
+  ```
+
+  This is the version an operator using the dashboard actually wants: it
+  trades against a real account in the bridge's own `AccountRegistry`
+  (whichever enabled `PAPER` account it finds), publishes every
+  opportunity/fill/rejection onto the bridge's real `EventBus` - so the
+  frontend's Opportunity Scanner and Live Execution panels show it as it
+  happens, no polling, nothing simulated on the frontend side - and is
+  gated by the dashboard's own `Start`/`Pause`/`StopNew`/`GlobalKillSwitch`
+  commands, not a fixed startup choice. See Section 4.2a.
+
+Without `--relationships-file`, both binaries behave exactly as they did
+before this was built (mode/LIVE-gate check only, or control-plane only)
+- this flag is what turns the loop on, and is fully backward compatible
+either way.
 
 **Verified against Polymarket's real, live production WebSocket** (not a
 mock, not a recording) while building this: connected to
@@ -416,7 +448,7 @@ constantly would be far more suspicious).
 ### 4.2 The orchestrator, what it actually does
 
 **Step 1 — Loads the relationships file at startup.**
-`orchestrator::load_relationship_config` reads the JSON `discovery`
+`spreadforge_orchestrator::load_relationship_config` reads the JSON `discovery`
 produces (Section 2.1) and `spreadforge_arb::RelationshipIndex::from_config`
 builds the index. Relationships with more than 2 legs (i.e.
 `MULTI_OUTCOME_EXHAUSTIVE` groups) are still indexed and evaluated by arb
@@ -439,26 +471,87 @@ touching that token** (not the whole universe), via
 here means the trade never reaches Leg1 - zero exposure, always.
 
 **Step 5 — Drives an approved opportunity through the execution state
-machine** (`execute_opportunity` in `orchestrator.rs`), submitting each
-leg through `PaperGateway` as a FOK (fill-or-kill) order. If the edge
-disappears before Leg2, or Leg2 can't fill, it unwinds Leg1 by selling
-the position back - and if *that* also fails, trips the kill switch
-(`UnwindFailed`, never a silent terminal state, per Section 2.7). Six
-tests in `orchestrator.rs` cover the full-fill happy path, a risk
-rejection, a successful unwind, and a failed unwind that trips the kill
-switch - all against a real `BookStore`, no network needed for these.
+machine** (`execute_opportunity` in `rust/orchestrator/src/lib.rs`),
+submitting each leg through `PaperGateway` as a FOK (fill-or-kill) order.
+If the edge disappears before Leg2, or Leg2 can't fill, it unwinds Leg1 by
+selling the position back - and if *that* also fails, trips the kill
+switch (`UnwindFailed`, never a silent terminal state, per Section 2.7).
+`execute_opportunity` itself never touches an `EventBus` or an account's
+balances - it returns a `TradeOutcome` carrying every `LegFill` that
+happened, so it stays exactly as unit-testable (six tests, all against a
+real `BookStore`, no network needed) whether it's driven by `run()` or
+`run_embedded()`.
 
 **Not wired here, on purpose, for now:**
-- **A dashboard `EventBus` hookup.** This is a standalone process, not
-  run inside `dashboard-bridge`, so nothing would be subscribed yet.
-  `tracing` logs (including a 60-second heartbeat with running totals)
-  are the observability surface today. The `emit.rs` wrappers described
-  in `docs/dashboard-extension-plan.md` already exist in every crate this
-  loop touches, ready for whenever this is worth wiring into the bus -
-  that's a natural follow-up, not required to call this loop "done."
 - **Reconciliation.** Nothing to reconcile against without a real
   exchange connection - PAPER mode never places a real order, so there's
   no real exchange-side state to compare against yet.
+- **True concurrent multi-account trading.** `run_embedded` (Section 4.2a)
+  trades one account at a time - whichever enabled `PAPER` account it
+  finds first - not several accounts' capital simultaneously.
+
+### 4.2a Wired into the dashboard: `run_embedded`
+
+`rust/orchestrator/src/lib.rs::run_embedded` is the same feed/detection
+core as `run()`, with three differences that make it the version worth
+running behind a real dashboard:
+
+1. **It publishes every opportunity as `Event::OpportunityFound`** on the
+   bridge's real `EventBus`, whether or not anything ends up trading it -
+   visible in the frontend's Opportunity Scanner panel the moment it
+   happens.
+2. **It trades against a real dashboard account.** For each opportunity,
+   `checkout_trading_account` picks the first enabled `PAPER` account in
+   `BridgeState`'s `AccountRegistry`, removes it from the registry for the
+   duration of the trade (so no lock is ever held across an `.await` -
+   see the module doc comment for why), runs `execute_opportunity` against
+   *that account's own* `risk_limits`/`risk_state`/`kill_switch` (not a
+   fresh local one), then puts it back. If no enabled `PAPER` account
+   exists, or `BridgeState.execute_enabled` is `false`, the opportunity is
+   still published but never traded.
+3. **`record_outcome` turns the result into real dashboard state**: every
+   `LegFill` is applied to that account's `AccountBalances` (cash and
+   positions actually move) and published as `Event::Fill`; the pass/fail
+   of the risk gate is published as `Event::RiskCheck`; the trade's
+   terminal outcome is published as one summarizing `Event::StateTransition`
+   (`Found -> Complete`/`Unwound`/`UnwindFailed`); and a failed unwind
+   additionally publishes `Event::KillSwitchTriggered` for that account.
+   All of this lands in the frontend through the exact same `BusEvent`
+   union and `dashboardReducer` that were built well before this loop
+   existed to publish anything to them (`frontend/src/types.ts`,
+   `frontend/src/state/reducer.ts`) - no frontend changes were needed.
+
+`BridgeState.execute_enabled` (an `AtomicBool`, not the `TradingStatus`
+enum itself - `spreadforge-orchestrator` can't depend on
+`spreadforge-dashboard-bridge` for that type without a dependency cycle)
+is what `Start`/`Pause`/`StopNew` actually control now: `Start` sets it
+`true`; `Pause`/`StopNew` set it `false`. They collapse to the same
+behavior here because every trade is a single synchronous pass - there's
+no notion of "let existing trades finish" when nothing is ever left open
+across loop iterations. `GlobalKillSwitch` also sets it `false` (and
+`trading_status` to `Paused`) in addition to tripping every account's own
+kill switch - a *global* switch that left the orchestrator free to keep
+trading newly-created accounts would not be much of a global switch.
+`GlobalKillSwitchReset` deliberately does **not** re-enable it - clearing
+the kill condition isn't the same as deciding trading should resume; an
+operator sends `Start` for that.
+
+What still can't act on a specific trade: `Cancel`, `EmergencyHedge`, and
+`EmergencyUnwind` all still only publish a signal (see `command.rs`) -
+not because of a missing wiring gap this time, but because there is
+nothing to target. Every trade resolves (filled, rejected, or unwound)
+within the single opportunity-processing pass that started it; there is
+never a resting order or an open position waiting across loop iterations
+for one of these commands to find by trade id. Closing that would need a
+fundamentally different execution model (resting orders, not FOK), which
+is out of scope here.
+
+`GET /state` (see Section 2.11) exposes this loop's live counters under
+`orchestrator: { running, execute_enabled, feed_events_processed,
+opportunities_found, trades_complete, trades_unwound,
+trades_unwind_failed, total_realized_pnl }` - `running: false` with all
+zero counters means the bridge was started without
+`--relationships-file`, not that something is broken.
 
 ### 4.3 The safe milestone: PAPER-mode live scanning (done)
 

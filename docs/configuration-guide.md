@@ -205,42 +205,54 @@ startup.
 
 ---
 
-## 6. Making it actually watch the market live (not just the dashboard)
+## 6. Making it actually watch the market live (and now, the dashboard too)
 
-**This is built now** - `rust/bin/hotpath` has a real orchestration loop
-(`rust/bin/hotpath/src/orchestrator.rs`): load a relationships file →
-start the live price feed → recheck relationships as prices move → run
-the risk gate → drive the trade state machine through `PaperGateway`.
-Turn it on with `--relationships-file`:
+**This is built now** - the orchestration loop (`rust/orchestrator`, the
+`spreadforge-orchestrator` crate) does: load a relationships file → start
+the live price feed → recheck relationships as prices move → run the
+risk gate → drive the trade state machine through `PaperGateway`. Two
+ways to turn it on, both using `--relationships-file`:
 
 ```bash
+# Standalone (bin/hotpath) - its own local, in-memory risk state, no dashboard.
 cargo run -p hotpath --bin hotpath -- \
   --mode paper \
   --relationships-file config/relationships/relationships-latest.json
+
+# Embedded in dashboard-bridge - trades a real dashboard account, publishes
+# every opportunity/fill/rejection onto the dashboard's live WebSocket feed.
+cargo run -p spreadforge-dashboard-bridge --bin dashboard-bridge -- \
+  --relationships-file config/relationships/relationships-latest.json
 ```
 
-Without that flag, every mode still behaves exactly as before (mode/
-LIVE-gate check only, prints one line, exits) - fully backward
-compatible. The full explanation of what the loop actually does, plus
-the real live-connection verification that caught and fixed two wire-
-format bugs along the way, is `docs/complete-guide.md` Section 4 - read
-that for the details; this section just points you at the command.
+Without that flag, either binary behaves exactly as it did before this
+was built - fully backward compatible. The full explanation of what the
+loop actually does, plus the real live-connection verification that
+caught and fixed two wire-format bugs along the way, is
+`docs/complete-guide.md` Section 4 (see Section 4.2a specifically for how
+the embedded, dashboard-driven version differs) - read that for the
+details; this section just points you at the commands.
 
-**Useful flags** (all optional, sensible defaults if omitted):
+**Useful flags** (all optional, sensible defaults if omitted - the same
+set on both binaries, except `dashboard-bridge` has no `--mode` since its
+loop is always PAPER-mode, gated by the dashboard's own Start/Pause/Stop
+New commands instead):
 
 | Flag | What it does |
 |---|---|
 | `--probe-size` | Size to check/trade each relationship at (default `10`) |
 | `--min-net-edge` | Minimum edge (USDC) before acting (default `0.01`) |
 | `--fee-rate-bps` | Flat fee assumption, provisional (default `200`) |
-| `--risk-limits-file` | Same signed file Section 4 above produces - only `.limits` is used outside LIVE mode |
+| `--risk-limits-file` | Same signed file Section 4 above produces - only `.limits` is used outside LIVE mode, and only by `bin/hotpath`; `dashboard-bridge`'s embedded loop always uses whichever account it's trading own risk limits instead |
 | `--ws-url` / `--rest-url` | Override the Polymarket endpoints (also settable via the now-actually-used `POLYMARKET_CLOB_WS_URL`/`POLYMARKET_CLOB_API_URL` env vars) |
 
 Only real ("LIVE") trades still need the one piece that's genuinely
 missing from the codebase: a gateway that signs and submits a real order
 (`docs/complete-guide.md` Section 4.4) - `--mode live` refuses to run
 this loop even with a relationships file, in code, regardless of flags,
-until that exists.
+until that exists (this refusal only applies to `bin/hotpath` - the
+embedded loop in `dashboard-bridge` is always PAPER-mode by construction,
+there is no `--mode` flag to even try to set it to LIVE).
 
 ---
 

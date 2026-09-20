@@ -40,6 +40,42 @@ struct Cli {
     /// `tracing`-logged either way.
     #[arg(long, env = "DATABASE_URL")]
     database_url: Option<String>,
+
+    /// Path to a relationships config file (written by
+    /// `python -m spreadforge.discovery`, see docs/complete-guide.md
+    /// Section 2.1). Providing this starts the embedded PAPER-mode
+    /// orchestrator loop (`spreadforge_orchestrator::run_embedded`) as a
+    /// background task sharing this bridge's real `EventBus` and
+    /// `AccountRegistry`; without it, the bridge behaves exactly as it
+    /// did before this flag existed (control plane only).
+    #[arg(long)]
+    relationships_file: Option<PathBuf>,
+
+    /// Size (in shares) to probe each relationship at when checking for
+    /// an opportunity, and the size actually traded if one's found.
+    #[arg(long, default_value = "10")]
+    probe_size: Decimal,
+
+    /// Minimum net edge (USDC) required before an opportunity is acted
+    /// on. See docs/complete-guide.md Section 2.3.
+    #[arg(long, default_value = "0.01")]
+    min_net_edge: Decimal,
+
+    /// Flat fee rate assumption in basis points - provisional, see
+    /// docs/polymarket-api-notes.md.
+    #[arg(long, default_value_t = 200)]
+    fee_rate_bps: u32,
+
+    /// Polymarket CLOB WebSocket URL. Same variable name documented (but
+    /// previously unused here) in .env.example.
+    #[arg(long, env = "POLYMARKET_CLOB_WS_URL")]
+    ws_url: Option<String>,
+
+    /// Polymarket CLOB REST URL, for snapshot bootstrap/resync. Same
+    /// variable name documented (but previously unused here) in
+    /// .env.example.
+    #[arg(long, env = "POLYMARKET_CLOB_API_URL")]
+    rest_url: Option<String>,
 }
 
 fn default_ceilings() -> RiskLimits {
@@ -136,6 +172,46 @@ async fn main() -> anyhow::Result<()> {
         }
     }
     let state = Arc::new(state);
+
+    if let Some(path) = &cli.relationships_file {
+        let relationships = spreadforge_orchestrator::load_relationship_config(path)?;
+        let arb_params =
+            spreadforge_orchestrator::default_arb_params(cli.min_net_edge, cli.fee_rate_bps);
+        let probe_size =
+            Size::new(cli.probe_size).map_err(|e| anyhow::anyhow!("invalid --probe-size: {e}"))?;
+        let embedded_config = spreadforge_orchestrator::EmbeddedConfig {
+            relationships,
+            arb_params,
+            probe_size,
+            ws_url: cli
+                .ws_url
+                .clone()
+                .unwrap_or_else(|| spreadforge_orchestrator::DEFAULT_CLOB_WS_URL.to_string()),
+            rest_url: cli
+                .rest_url
+                .clone()
+                .unwrap_or_else(|| spreadforge_orchestrator::DEFAULT_CLOB_REST_URL.to_string()),
+        };
+        let registry = state.registry.clone();
+        let bus = state.bus.clone();
+        let execute_enabled = state.execute_enabled.clone();
+        let stats = state.orchestrator_stats.clone();
+        tokio::spawn(async move {
+            if let Err(e) = spreadforge_orchestrator::run_embedded(
+                embedded_config,
+                registry,
+                bus,
+                execute_enabled,
+                stats,
+            )
+            .await
+            {
+                tracing::error!(error = %e, "embedded orchestrator loop exited with an error");
+            }
+        });
+        tracing::info!("embedded PAPER-mode orchestrator loop starting");
+    }
+
     let app = server::build_router(state);
 
     tracing::info!(%addr, live_mode_unlocked, "dashboard-bridge listening");
