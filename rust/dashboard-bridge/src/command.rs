@@ -63,6 +63,18 @@ pub enum DashboardCommand {
         account_id: AccountId,
         reason: String,
     },
+    /// The one deliberate plaintext entry point in this whole enum - see
+    /// `credentials.rs`. Never handled by `validate_and_apply` (that
+    /// mutation needs an async Postgres write, which `validate_and_apply`
+    /// deliberately stays free of - see `server.rs::command_handler`'s
+    /// special-cased dispatch) and never passed to `spawn_audit_write`
+    /// without going through `redact_for_audit()` first.
+    AccountSetCredentials {
+        account_id: AccountId,
+        api_key: String,
+        api_secret: String,
+        api_passphrase: String,
+    },
 
     AllocateCapitalManual {
         total_capital: Decimal,
@@ -95,6 +107,7 @@ impl DashboardCommand {
             DashboardCommand::AccountSetMode { .. } => "AccountSetMode",
             DashboardCommand::AccountSetLimits { .. } => "AccountSetLimits",
             DashboardCommand::AccountKillSwitchReset { .. } => "AccountKillSwitchReset",
+            DashboardCommand::AccountSetCredentials { .. } => "AccountSetCredentials",
             DashboardCommand::AllocateCapitalManual { .. } => "AllocateCapitalManual",
             DashboardCommand::AllocateCapitalAutomatic { .. } => "AllocateCapitalAutomatic",
             DashboardCommand::StrategySetThresholds(_) => "StrategySetThresholds",
@@ -119,6 +132,18 @@ impl DashboardCommand {
         )
     }
 
+    /// True for commands that can change an account's `risk_limits` - the
+    /// complement `mutates_account_registry` deliberately excludes
+    /// (`AccountSetLimits` isn't an `accounts` table column). `AccountCreate`
+    /// is included too since a brand new account's initial limits also need
+    /// a row to exist, not just its `accounts` row.
+    pub fn mutates_account_risk_limits(&self) -> bool {
+        matches!(
+            self,
+            DashboardCommand::AccountCreate { .. } | DashboardCommand::AccountSetLimits { .. }
+        )
+    }
+
     /// The `account_id` this command names, if any - *not* proof that
     /// account exists. The audit writer only trusts this once paired with
     /// an accepted outcome (see `server.rs::audit_account_id`), since a
@@ -129,8 +154,29 @@ impl DashboardCommand {
             | DashboardCommand::AccountDisable { account_id }
             | DashboardCommand::AccountSetMode { account_id, .. }
             | DashboardCommand::AccountSetLimits { account_id, .. }
-            | DashboardCommand::AccountKillSwitchReset { account_id, .. } => Some(*account_id),
+            | DashboardCommand::AccountKillSwitchReset { account_id, .. }
+            | DashboardCommand::AccountSetCredentials { account_id, .. } => Some(*account_id),
             _ => None,
+        }
+    }
+
+    /// The only safe form of this command to ever pass to
+    /// `spawn_audit_write` - `dashboard_commands.payload` is a durable,
+    /// readable-later JSONB column, not a secret store. Every variant but
+    /// `AccountSetCredentials` carries nothing sensitive and clones
+    /// through unchanged; that one variant's three plaintext fields are
+    /// replaced with a fixed placeholder before it's ever serialized.
+    pub fn redact_for_audit(&self) -> DashboardCommand {
+        match self {
+            DashboardCommand::AccountSetCredentials { account_id, .. } => {
+                DashboardCommand::AccountSetCredentials {
+                    account_id: *account_id,
+                    api_key: "<redacted>".into(),
+                    api_secret: "<redacted>".into(),
+                    api_passphrase: "<redacted>".into(),
+                }
+            }
+            other => other.clone(),
         }
     }
 }
@@ -146,7 +192,7 @@ pub struct CommandOutcome {
 }
 
 impl CommandOutcome {
-    fn ok() -> Self {
+    pub(crate) fn ok() -> Self {
         Self {
             accepted: true,
             reason: None,
@@ -160,7 +206,7 @@ impl CommandOutcome {
             account_id: Some(account_id),
         }
     }
-    fn rejected(reason: impl Into<String>) -> Self {
+    pub(crate) fn rejected(reason: impl Into<String>) -> Self {
         Self {
             accepted: false,
             reason: Some(reason.into()),
@@ -270,6 +316,20 @@ pub fn validate_and_apply(
         DashboardCommand::AccountKillSwitchReset { account_id, reason } => {
             reset_one_account(state, *account_id, reason, actor)
         }
+        // Deliberately never handled here: persisting credentials needs an
+        // async Postgres write (encryption itself is sync, but this
+        // command isn't durable - and thus not meaningfully "set" - unless
+        // it actually reaches account_credentials), which this function
+        // can't do since every other command applies synchronously.
+        // server.rs::command_handler special-cases this variant to call
+        // credentials::apply_account_set_credentials instead, before this
+        // function is ever reached. This arm exists only so the match
+        // stays exhaustive if something else ever calls validate_and_apply
+        // directly with this variant.
+        DashboardCommand::AccountSetCredentials { .. } => CommandOutcome::rejected(
+            "AccountSetCredentials must be submitted through the normal command endpoint, \
+             not applied via validate_and_apply directly",
+        ),
 
         DashboardCommand::AllocateCapitalManual {
             total_capital,
@@ -586,6 +646,12 @@ mod tests {
             },
             DashboardCommand::AllocateCapitalAutomatic {
                 total_capital: dec!(1),
+            },
+            DashboardCommand::AccountSetCredentials {
+                account_id: id,
+                api_key: "k".into(),
+                api_secret: "s".into(),
+                api_passphrase: "p".into(),
             },
         ];
         let names: std::collections::HashSet<&str> =
@@ -988,5 +1054,52 @@ mod tests {
         assert_eq!(*s.trading_status.lock().unwrap(), TradingStatus::Paused);
         validate_and_apply(&DashboardCommand::StopNew, &s, "ops");
         assert_eq!(*s.trading_status.lock().unwrap(), TradingStatus::StoppedNew);
+    }
+
+    #[test]
+    fn redact_for_audit_strips_plaintext_from_account_set_credentials() {
+        let id = AccountId::new_v4();
+        let command = DashboardCommand::AccountSetCredentials {
+            account_id: id,
+            api_key: "sk_live_super_secret_key".into(),
+            api_secret: "super_secret_value".into(),
+            api_passphrase: "correct horse battery staple".into(),
+        };
+        let redacted = command.redact_for_audit();
+        let json = serde_json::to_string(&redacted).unwrap();
+        assert!(!json.contains("sk_live_super_secret_key"));
+        assert!(!json.contains("super_secret_value"));
+        assert!(!json.contains("correct horse battery staple"));
+        // account_id itself isn't a secret and must survive redaction -
+        // the audit row still needs it for the FK/lookup.
+        assert!(json.contains(&id.to_string()));
+    }
+
+    #[test]
+    fn redact_for_audit_is_a_no_op_for_every_other_variant() {
+        let command = DashboardCommand::GlobalKillSwitch {
+            reason: "halt".into(),
+        };
+        let redacted = command.redact_for_audit();
+        assert_eq!(
+            serde_json::to_string(&command).unwrap(),
+            serde_json::to_string(&redacted).unwrap()
+        );
+    }
+
+    #[test]
+    fn validate_and_apply_refuses_account_set_credentials_directly() {
+        let s = state();
+        let outcome = validate_and_apply(
+            &DashboardCommand::AccountSetCredentials {
+                account_id: AccountId::new_v4(),
+                api_key: "k".into(),
+                api_secret: "s".into(),
+                api_passphrase: "p".into(),
+            },
+            &s,
+            "test",
+        );
+        assert!(!outcome.accepted);
     }
 }

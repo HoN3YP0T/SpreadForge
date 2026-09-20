@@ -113,6 +113,13 @@ export interface Account {
   created_at: string;
 }
 
+// Present once AccountSetCredentials has succeeded for this account - only
+// ever the masked identifier, never ciphertext or plaintext.
+export interface AccountCredentialsMasked {
+  account_id: AccountId;
+  api_key_masked: string;
+}
+
 export interface AccountSnapshot {
   account: Account;
   cash_balance: string;
@@ -126,6 +133,7 @@ export interface AccountSnapshot {
   daily_net_pnl: string;
   kill_switch_global_tripped: boolean;
   risk_limits: RiskLimits;
+  credentials_masked: AccountCredentialsMasked | null;
 }
 
 export interface StrategyThresholds {
@@ -191,6 +199,13 @@ export type DashboardCommand =
   | { type: "AccountSetMode"; account_id: AccountId; mode: AccountMode }
   | { type: "AccountSetLimits"; account_id: AccountId; limits: RiskLimits }
   | { type: "AccountKillSwitchReset"; account_id: AccountId; reason: string }
+  | {
+      type: "AccountSetCredentials";
+      account_id: AccountId;
+      api_key: string;
+      api_secret: string;
+      api_passphrase: string;
+    }
   | { type: "AllocateCapitalManual"; total_capital: string; allocations: Record<AccountId, string> }
   | { type: "AllocateCapitalAutomatic"; total_capital: string }
   | ({ type: "StrategySetThresholds" } & StrategyThresholds);

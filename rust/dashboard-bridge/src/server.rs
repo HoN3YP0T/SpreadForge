@@ -4,6 +4,7 @@
 
 use crate::audit::spawn_audit_write;
 use crate::command::{validate_and_apply, CommandOutcome, DashboardCommand};
+use crate::credentials::apply_account_set_credentials;
 use crate::snapshot::{build_snapshot, StateSnapshot};
 use crate::state::BridgeState;
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
@@ -39,7 +40,23 @@ async fn command_handler(
     State(state): State<Arc<BridgeState>>,
     Json(request): Json<CommandRequest>,
 ) -> Json<CommandResponse> {
-    let outcome = validate_and_apply(&request.command, &state, &request.actor);
+    // AccountSetCredentials is the one command that needs an `.await`
+    // (a real Postgres write, not just an in-memory mutation) to be
+    // meaningfully "applied" at all - see command.rs's stub arm and
+    // credentials.rs's module doc comment for why this can't go through
+    // validate_and_apply like everything else.
+    let outcome = if let DashboardCommand::AccountSetCredentials {
+        account_id,
+        api_key,
+        api_secret,
+        api_passphrase,
+    } = &request.command
+    {
+        apply_account_set_credentials(&state, *account_id, api_key, api_secret, api_passphrase)
+            .await
+    } else {
+        validate_and_apply(&request.command, &state, &request.actor)
+    };
     let command_version = state.next_command_version();
 
     tracing::info!(
@@ -51,10 +68,12 @@ async fn command_handler(
     );
 
     // Spawned, never awaited: a slow or unreachable Postgres can never add
-    // latency to, or fail, the command response below.
+    // latency to, or fail, the command response below. `redact_for_audit`
+    // (not `.clone()`) so a plaintext credential submitted here never
+    // reaches `dashboard_commands.payload`.
     spawn_audit_write(
         state.clone(),
-        request.command.clone(),
+        request.command.redact_for_audit(),
         outcome.clone(),
         command_version,
         request.actor.clone(),

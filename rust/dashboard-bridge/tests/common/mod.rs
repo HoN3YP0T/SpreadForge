@@ -53,6 +53,20 @@ pub async fn spawn_server_with_audit_pool(pool: sqlx::PgPool) -> (SocketAddr, Ar
     spawn(state).await
 }
 
+/// Same as `spawn_server_with_audit_pool`, but also with `state.secrets`
+/// set - for `AccountSetCredentials` tests, which need both a database and
+/// an encryption key configured to ever accept anything.
+pub async fn spawn_server_with_audit_pool_and_secrets(
+    pool: sqlx::PgPool,
+) -> (SocketAddr, Arc<BridgeState>) {
+    let state = BridgeState::new(EventBus::default(), test_ceilings(), false)
+        .with_audit_pool(pool)
+        .with_secrets_manager(spreadforge_accounts::SecretsManager::from_key_material(
+            "integration-test-master-key",
+        ));
+    spawn(state).await
+}
+
 async fn spawn(state: BridgeState) -> (SocketAddr, Arc<BridgeState>) {
     let state = Arc::new(state);
     let app = server::build_router(state.clone());

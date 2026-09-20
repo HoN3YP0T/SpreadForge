@@ -100,6 +100,14 @@ pub struct AccountContext {
     pub risk_state: RiskState,
     pub kill_switch: KillSwitch,
     pub balances: AccountBalances,
+    /// Set once this account's API credentials have been submitted and
+    /// encrypted (see `dashboard-bridge`'s `AccountSetCredentials`
+    /// command) - `None` means no credentials configured yet, not that
+    /// they were cleared. Never holds ciphertext or plaintext, only the
+    /// masked identifier `AccountCredentialsMasked` already carries - the
+    /// real encrypted material lives only in Postgres's
+    /// `account_credentials` table.
+    pub credentials_masked: Option<AccountCredentialsMasked>,
 }
 
 impl AccountContext {
@@ -110,6 +118,7 @@ impl AccountContext {
             risk_state: RiskState::new(now),
             kill_switch: KillSwitch::new(),
             balances: AccountBalances::default(),
+            credentials_masked: None,
         }
     }
 }

@@ -972,7 +972,7 @@ pub async fn run_embedded(
         rest_url: config.rest_url.clone(),
         backoff: Default::default(),
     };
-    let engine = FeedEngine::new(feed_cfg, store.clone());
+    let engine = FeedEngine::new(feed_cfg, store.clone()).with_event_bus(bus.clone());
     let (tx, mut rx) = tokio::sync::mpsc::channel(1024);
     let feed_tokens = token_ids.clone();
     tokio::spawn(async move {

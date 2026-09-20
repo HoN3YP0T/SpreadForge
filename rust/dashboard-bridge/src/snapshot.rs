@@ -33,6 +33,10 @@ pub struct AccountSnapshot {
     /// so a dashboard client can compute "N% of limit" alerts itself
     /// without a second source of truth for what the limit is.
     pub risk_limits: RiskLimits,
+    /// `Some` once `AccountSetCredentials` has succeeded for this account -
+    /// only ever the masked identifier (see `spreadforge_accounts::secrets
+    /// ::mask_secret`), never ciphertext, never plaintext.
+    pub credentials_masked: Option<spreadforge_accounts::AccountCredentialsMasked>,
 }
 
 /// Live counters from the embedded orchestrator loop (see
@@ -85,6 +89,7 @@ pub fn build_snapshot(state: &Arc<BridgeState>) -> StateSnapshot {
             daily_net_pnl: ctx.risk_state.daily_net_pnl(now),
             kill_switch_global_tripped: ctx.kill_switch.is_globally_tripped(),
             risk_limits: ctx.risk_limits.clone(),
+            credentials_masked: ctx.credentials_masked.clone(),
         })
         .collect();
     drop(registry);

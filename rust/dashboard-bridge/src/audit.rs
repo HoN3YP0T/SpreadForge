@@ -31,6 +31,11 @@ pub fn spawn_audit_write(
                 tracing::warn!(error = %e, "dashboard audit: failed to mirror accounts to Postgres");
             }
         }
+        if outcome.accepted && command.mutates_account_risk_limits() {
+            if let Err(e) = mirror_account_risk_limits(&pool, &state).await {
+                tracing::warn!(error = %e, "dashboard audit: failed to mirror account_risk_limits to Postgres");
+            }
+        }
 
         if let Err(e) = write_command_row(&pool, &command, &outcome, command_version, &actor).await
         {
@@ -113,6 +118,57 @@ async fn mirror_accounts(pool: &sqlx::PgPool, state: &BridgeState) -> Result<(),
         .bind(account.enabled)
         .bind(account.capital_allocation)
         .bind(account.created_at)
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Mirrors every account's *current* `risk_limits` - simplest correct
+/// option, same "just mirror everything" shape `mirror_accounts` already
+/// uses, rather than trying to track which single account a
+/// `AccountSetLimits`/`AccountCreate` command touched. Needed for
+/// `main.rs`'s startup reload to actually restore an account's real
+/// limits rather than silently falling back to the platform ceiling.
+async fn mirror_account_risk_limits(
+    pool: &sqlx::PgPool,
+    state: &BridgeState,
+) -> Result<(), sqlx::Error> {
+    let entries: Vec<(spreadforge_events::AccountId, spreadforge_risk::RiskLimits)> = {
+        let registry = state.registry.lock().unwrap();
+        registry
+            .all()
+            .map(|ctx| (ctx.account.id, ctx.risk_limits.clone()))
+            .collect()
+    };
+
+    for (account_id, limits) in entries {
+        sqlx::query(
+            "INSERT INTO account_risk_limits \
+             (account_id, max_order_size, max_per_market_exposure, max_per_event_exposure, \
+              max_unhedged_notional, max_unhedged_seconds, max_concurrent_arb_trades, \
+              max_open_orders, daily_loss_limit, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now()) \
+             ON CONFLICT (account_id) DO UPDATE SET \
+                max_order_size = EXCLUDED.max_order_size, \
+                max_per_market_exposure = EXCLUDED.max_per_market_exposure, \
+                max_per_event_exposure = EXCLUDED.max_per_event_exposure, \
+                max_unhedged_notional = EXCLUDED.max_unhedged_notional, \
+                max_unhedged_seconds = EXCLUDED.max_unhedged_seconds, \
+                max_concurrent_arb_trades = EXCLUDED.max_concurrent_arb_trades, \
+                max_open_orders = EXCLUDED.max_open_orders, \
+                daily_loss_limit = EXCLUDED.daily_loss_limit, \
+                updated_at = now()",
+        )
+        .bind(account_id)
+        .bind(limits.max_order_size.raw())
+        .bind(limits.max_per_market_exposure)
+        .bind(limits.max_per_event_exposure)
+        .bind(limits.max_unhedged_notional)
+        .bind(limits.max_unhedged_seconds as i32)
+        .bind(limits.max_concurrent_arb_trades as i32)
+        .bind(limits.max_open_orders as i32)
+        .bind(limits.daily_loss_limit)
         .execute(pool)
         .await?;
     }

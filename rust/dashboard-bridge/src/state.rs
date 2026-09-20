@@ -5,7 +5,7 @@
 //! at a time, atomically, never interleaved.
 
 use rust_decimal::Decimal;
-use spreadforge_accounts::AccountRegistry;
+use spreadforge_accounts::{AccountRegistry, SecretsManager};
 use spreadforge_events::EventBus;
 use spreadforge_orchestrator::OrchestratorStats;
 use spreadforge_risk::RiskLimits;
@@ -92,6 +92,13 @@ pub struct BridgeState {
     /// `GET /state` by `snapshot.rs`. Stays at its all-zero default when
     /// no orchestrator was started.
     pub orchestrator_stats: Arc<OrchestratorStats>,
+    /// AES-256-GCM encryption for account API credentials at rest (see
+    /// `spreadforge_accounts::secrets`), keyed from
+    /// `SPREADFORGE_SECRETS_MASTER_KEY`. `None` means that env var wasn't
+    /// set - the bridge is fully functional either way, but
+    /// `AccountSetCredentials` (see `credentials.rs`) refuses to run
+    /// without it rather than silently skipping encryption.
+    pub secrets: Option<SecretsManager>,
 }
 
 impl BridgeState {
@@ -107,11 +114,17 @@ impl BridgeState {
             audit_pool: None,
             execute_enabled: Arc::new(AtomicBool::new(false)),
             orchestrator_stats: Arc::new(OrchestratorStats::default()),
+            secrets: None,
         }
     }
 
     pub fn with_audit_pool(mut self, pool: sqlx::PgPool) -> Self {
         self.audit_pool = Some(pool);
+        self
+    }
+
+    pub fn with_secrets_manager(mut self, secrets: SecretsManager) -> Self {
+        self.secrets = Some(secrets);
         self
     }
 

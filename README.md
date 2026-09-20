@@ -57,7 +57,9 @@ If you keep these four points in mind, everything below will make sense.
   - a live feed of trade progress and fills
   - a live order book view
   - an accounts panel: create accounts, turn them on/off, set limits,
-    reset a tripped kill switch, and split capital between them
+    save each account's own Polymarket API credentials (encrypted before
+    they're ever written to disk — see below), reset a tripped kill
+    switch, and split capital between them
 - **Real-time alerts** — 10 built-in warning types (kill switch tripped,
   a risk check failed, daily loss limit approaching, stale market data,
   and more), all appearing instantly, no page refresh needed
@@ -69,7 +71,15 @@ If you keep these four points in mind, everything below will make sense.
 - **Kill switch** — one click stops all new trades instantly, globally or
   per account; it never clears itself, only an explicit reset does
 - **Full audit trail** — every command anyone issues from the dashboard
-  is written to the database with who did it and when
+  is written to the database with who did it and when; a submitted API
+  credential is redacted before that row is ever written, so the audit
+  trail itself never becomes a place secrets leak from
+- **Encrypted credential storage, per trading account** — each account
+  can hold its own Polymarket API key/secret/passphrase, encrypted
+  (AES-256-GCM) before it's written to the database. The dashboard only
+  ever shows a masked identifier (like `****9f2a`) afterward, and it
+  survives a restart — see "Credentials/secrets" below for what you need
+  to set up to use this
 - **Analytics** — the same profit/loss and performance numbers a backtest
   or research script computes are the exact numbers the dashboard shows
   (one shared source of truth, not two separate calculations)
@@ -271,7 +281,7 @@ is and whether you actually need it yet:
 | Variable | Do you need it now? | What it's for |
 |---|---|---|
 | `DATABASE_URL` | **Yes** | Where your PostgreSQL database lives |
-| `SPREADFORGE_SECRETS_MASTER_KEY` | Optional | Encrypts saved credentials at rest; nothing uses this yet, but pick a real random value anyway (not the placeholder) |
+| `SPREADFORGE_SECRETS_MASTER_KEY` | Optional | Encrypts a trading account's saved API credentials at rest. Genuinely used now: without it (and a database), the dashboard's "Set Credentials" form on an account refuses to save anything — set a real random value if you want to use that |
 | `DASHBOARD_BRIDGE_BIND_ADDR` | No, has a working default | Which local address the Rust bridge listens on |
 | `DASHBOARD_API_BIND_HOST` / `DASHBOARD_API_BIND_PORT` | No, has a working default | Which local address the Python API listens on |
 | `DASHBOARD_BRIDGE_URL` / `DASHBOARD_BRIDGE_WS_URL` | No, has a working default | How the Python API finds the Rust bridge |

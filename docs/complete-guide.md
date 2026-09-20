@@ -274,8 +274,13 @@ A live webpage with six sections:
 5. **Order Book** — live best-price view per market.
 6. **Accounts** — every trading account's balance/positions/limits, a
    form to create new accounts, per-account enable/disable/mode/limits/
-   kill-switch-reset controls, and capital-allocation controls (split
-   capital across accounts either manually or automatically).
+   credentials/kill-switch-reset controls, and capital-allocation
+   controls (split capital across accounts either manually or
+   automatically). "Set Credentials" submits that account's own
+   Polymarket API key/secret/passphrase, encrypted before it's written to
+   Postgres (`AccountSetCredentials` — see Section 2.13 and
+   `docs/configuration-guide.md` Section 2.2a); the panel only ever shows
+   a masked identifier back, never the value just submitted.
 
 Nothing on the page polls the server on a timer — everything updates the
 instant it happens, over one live connection.
@@ -312,8 +317,12 @@ logged path — nothing bypasses it:
   trade — see Section 4.2a for why.
 - **Per account**: create, enable/disable, switch PAPER↔LIVE, set that
   account's own risk limits (capped by the platform-wide ceiling — an
-  account can never be given *more* room than the platform allows),
-  reset that one account's kill switch
+  account can never be given *more* room than the platform allows), set
+  that account's own Polymarket API credentials (`AccountSetCredentials`
+  — encrypted before it's written to Postgres, requires
+  `SPREADFORGE_SECRETS_MASTER_KEY` and a database to be configured or the
+  command refuses outright; see `docs/configuration-guide.md` Section
+  2.2a), reset that one account's kill switch
 - **Capital**: split total capital across accounts manually (you pick
   the amounts) or automatically (weighted by how much headroom each
   account has left)

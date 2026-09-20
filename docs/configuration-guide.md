@@ -71,6 +71,40 @@ one.
 | `VITE_DASHBOARD_API_URL` | **`frontend/.env.local`** (or exported `VITE_...` shell var — see Section 1) | `http://127.0.0.1:8000` | How the webpage finds `dashboard-api`. |
 | `VITE_DASHBOARD_WS_URL` | **`frontend/.env.local`** | `ws://127.0.0.1:8000/ws/events` | Same, for live updates. |
 | `SPREADFORGE_MODE` | shell env, or `--mode` flag on `hotpath` | `discovery` | See `docs/complete-guide.md` Section 2.9 |
+| `SPREADFORGE_SECRETS_MASTER_KEY` | shell env (never write this to a file that gets committed) | unset | Encrypts a trading account's API key/secret/passphrase at rest before it's written to Postgres. Genuinely used now: `dashboard-bridge`'s `AccountSetCredentials` command (Accounts panel → "Set Credentials") refuses to run without both this **and** `--database-url` set — there is no in-memory-only fallback, see Section 2.3a below. |
+
+### 2.2a Storing a trading account's own API credentials in the database
+
+Each *trading account* (Section 2.11's Accounts panel — not a human
+login, this project doesn't have those) can hold its own Polymarket API
+key/secret/passphrase, submitted through the dashboard's "Set
+Credentials" form on that account's card and encrypted (AES-256-GCM)
+before it ever reaches Postgres. This is separate from, and doesn't
+replace, the single `POLYMARKET_API_KEY`/`_SECRET`/`_PASSPHRASE` set in
+Section 2.3 below (those are for `rust/recon`'s own request signing, a
+different code path) — this is what lets several trading accounts, each
+with their own real Polymarket credentials, exist side by side.
+
+Two things both have to be configured for this to work at all, or the
+command is rejected outright with a clear reason:
+
+- `SPREADFORGE_SECRETS_MASTER_KEY` (above) — the encryption key. This one
+  key still lives in an env var, not the database itself (you can't
+  encrypt secrets with a key stored next to them).
+- `--database-url` / `DATABASE_URL` on `dashboard-bridge` — a real
+  Postgres. Without it, "storing" a credential would only ever live in
+  RAM and vanish on the next restart, which isn't actually storing it —
+  so this command refuses rather than silently pretending to have saved
+  something durable.
+
+Once both are set, credentials genuinely survive a `dashboard-bridge`
+restart: on startup it reads every account (and its risk limits and
+masked credential status) back from Postgres and rebuilds its in-memory
+registry from that — see `docs/dashboard-extension-plan.md`'s "Known
+gaps" section (the `AccountSetCredentials` entry) for the full
+technical story. What you'll see afterward is only ever a masked
+identifier like `****9f2a` — the dashboard never displays, and this
+bridge never logs, the real value again after it's saved.
 
 ### 2.3 Needed once you build real signing / go toward LIVE trading (see `docs/complete-guide.md` Section 4)
 
@@ -90,8 +124,7 @@ Found by checking the actual code, not assumed:
 | Key | What you'd expect | What actually happens today |
 |---|---|---|
 | `POLYMARKET_GAMMA_API_URL` | Change which Gamma API endpoint `discovery` calls | **Does nothing.** `discovery/__main__.py` constructs `GammaClient()` with no arguments, so it always uses the hardcoded default URL in `gamma_client.py`, regardless of this variable. |
-| `POLYMARKET_CLOB_API_URL` / `POLYMARKET_CLOB_WS_URL` | Change which CLOB endpoints the feed/recon connect to | **Not read by any Rust code.** There's no live feed process yet to consume these (see `docs/complete-guide.md` Section 4) — reserved for when the orchestrator is built. |
-| `SPREADFORGE_SECRETS_MASTER_KEY` | Encrypt account credentials at rest | **Not read anywhere in production code.** `SecretsManager::from_env` exists and is tested, but no dashboard command currently calls it — creating an account today never touches this key. Reserved for when credential storage is wired into a command. |
+| `POLYMARKET_CLOB_API_URL` / `POLYMARKET_CLOB_WS_URL` | Change which CLOB endpoints the feed/recon connect to | **Now read** by `hotpath`/`dashboard-bridge`'s `--ws-url`/`--rest-url` flags (Section 6 below), which default to these env vars if set — no longer reserved/unused. |
 | `POLYMARKET_CHAIN_ID` | Select which chain (Polygon mainnet = 137) | Informational only right now — nothing reads it. |
 
 If you want any of the first two to actually take effect, that's a small

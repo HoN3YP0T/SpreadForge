@@ -171,6 +171,44 @@ async fn main() -> anyhow::Result<()> {
             );
         }
     }
+
+    match std::env::var("SPREADFORGE_SECRETS_MASTER_KEY") {
+        Ok(key_material) => {
+            tracing::info!(
+                "SPREADFORGE_SECRETS_MASTER_KEY configured - AccountSetCredentials is available"
+            );
+            state = state.with_secrets_manager(
+                spreadforge_accounts::SecretsManager::from_key_material(&key_material),
+            );
+        }
+        Err(_) => {
+            tracing::warn!(
+                "no SPREADFORGE_SECRETS_MASTER_KEY configured - AccountSetCredentials will reject every request"
+            );
+        }
+    }
+
+    if let Some(pool) = &state.audit_pool {
+        match spreadforge_dashboard_bridge::load_accounts_from_db(
+            pool,
+            &state.ceilings.account_limits,
+        )
+        .await
+        {
+            Ok(registry) => {
+                let count = registry.len();
+                *state.registry.lock().unwrap() = registry;
+                tracing::info!(count, "reloaded accounts from Postgres");
+            }
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "failed to reload accounts from Postgres - starting with an empty registry"
+                );
+            }
+        }
+    }
+
     let state = Arc::new(state);
 
     if let Some(path) = &cli.relationships_file {

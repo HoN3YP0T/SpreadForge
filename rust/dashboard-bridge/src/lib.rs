@@ -8,10 +8,14 @@
 
 pub mod audit;
 pub mod command;
+pub mod credentials;
+pub mod reload;
 pub mod server;
 pub mod snapshot;
 pub mod state;
 
 pub use command::{validate_and_apply, CommandOutcome, DashboardCommand};
+pub use credentials::apply_account_set_credentials;
+pub use reload::load_accounts_from_db;
 pub use snapshot::{build_snapshot, AccountSnapshot, OrchestratorSnapshot, StateSnapshot};
 pub use state::{BridgeState, PlatformCeilings, StrategyThresholds, TradingStatus};

@@ -100,11 +100,13 @@ each step lands so a new session can resume without re-deriving context.
         just the four `accounts` columns dashboard commands can actually
         change (`label`/`mode`/`enabled`/`capital_allocation`) via
         upsert, after any accepted command `mutates_account_registry()`.
-        This is *not* general account persistence/reload-on-restart -
-        `account_risk_limits`/`capital_allocations`/`account_credentials`
-        remain unwritten, and the bridge still never reads accounts back
-        from Postgres at startup; it exists solely so the FK never
-        breaks. (2) A *rejected* "account not found" command still names
+        At the time this was written, this was *not* general account
+        persistence/reload-on-restart - it existed solely so the FK never
+        broke. Update: general reload-on-restart was later built too (see
+        "Known gaps" below, the `AccountSetCredentials` entry) - `account_
+        risk_limits` and `account_credentials` are now mirrored the same
+        way, and the bridge reads all three back at startup.
+        (2) A *rejected* "account not found" command still names
         an `account_id` that was never confirmed to exist and was never
         mirrored - inserting it into the FK column would fail the same
         way. Solved by `audit_account_id()`: the column is only ever set
@@ -380,15 +382,28 @@ in `rust/accounts/src/model.rs`), not `Paper`/`Live`.
   account trades at a time (the first enabled PAPER account found,
   checked out for the duration of each trade - see
   `checkout_trading_account`), not true concurrent multi-account trading.
-- The `accounts` table mirror `audit.rs` writes (see Step 4's audit-
-  persistence entry above) is deliberately partial: only the four columns
-  dashboard commands can change. `account_risk_limits`,
-  `capital_allocations`, and `account_credentials` remain unwritten from
-  Rust, and the bridge never reads any of this back from Postgres at
-  startup - every account still has to be recreated in memory (e.g. via
-  `AccountCreate`) after a bridge restart. This exists only to satisfy
-  `dashboard_commands.account_id`'s foreign key, not as account
-  durability/reload.
+- Update: this gap is closed. `audit.rs` now also mirrors
+  `account_risk_limits` (`mirror_account_risk_limits`, triggered by
+  `AccountCreate`/`AccountSetLimits`), and a real
+  `AccountSetCredentials` command (`credentials.rs`) encrypts and writes
+  `account_credentials` - both alongside the `accounts` mirror that
+  already existed. `main.rs` reads all three back at startup
+  (`reload::load_accounts_from_db`, a `LEFT JOIN` across all three
+  tables) and rebuilds `AccountRegistry` from them, so an account -
+  including its custom risk limits and whether credentials are
+  configured - genuinely survives a bridge restart now, not just its
+  `dashboard_commands.account_id` foreign key. `capital_allocations`
+  remains write-only (an append-only history table, not current state to
+  reload). Never decrypts on reload: only `account_credentials.
+  api_key_masked` (computed once at write time) is read back, so a
+  reloaded account shows the same masked identifier without
+  `SecretsManager::decrypt` ever running outside the as-yet-unbuilt
+  order-signing path. `AccountSetCredentials` refuses to run at all
+  unless both `SPREADFORGE_SECRETS_MASTER_KEY` and `--database-url` are
+  configured - there is no in-memory-only fallback, since a credential
+  that isn't durable isn't meaningfully "stored." See
+  `docs/configuration-guide.md` Section 2.3 for the operator-facing
+  version of this.
 - The frontend's account cards still apply `Fill` bus events to their
   displayed cash/position optimistically client-side
   (`src/state/reducer.ts`, `applyFillOptimistically`) as a fast first

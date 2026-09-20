@@ -138,10 +138,15 @@ function AccountCard({
 }) {
   const [showLimits, setShowLimits] = useState(false);
   const [limits, setLimits] = useState<RiskLimits>(DEFAULT_LIMITS);
+  const [showCredentials, setShowCredentials] = useState(false);
+  const [apiKey, setApiKey] = useState("");
+  const [apiSecret, setApiSecret] = useState("");
+  const [apiPassphrase, setApiPassphrase] = useState("");
   const toggle = useCommand(onRefresh);
   const modeCmd = useCommand(onRefresh);
   const limitsCmd = useCommand(onRefresh);
   const resetCmd = useCommand(onRefresh);
+  const credsCmd = useCommand(onRefresh);
 
   const a = acct.account;
 
@@ -156,6 +161,11 @@ function AccountCard({
             {a.enabled ? "ENABLED" : "DISABLED"}
           </span>
           {acct.kill_switch_global_tripped && <span className="badge badge-red">KILL SWITCH</span>}
+          {acct.credentials_masked && (
+            <span className="badge badge-gray" title="API key configured">
+              KEY {acct.credentials_masked.api_key_masked}
+            </span>
+          )}
         </span>
         <span className="row">
           <button
@@ -181,6 +191,9 @@ function AccountCard({
             Reset Kill Switch
           </button>
           <button onClick={() => setShowLimits((s) => !s)}>{showLimits ? "Hide Limits" : "Set Limits"}</button>
+          <button onClick={() => setShowCredentials((s) => !s)}>
+            {showCredentials ? "Hide Credentials" : acct.credentials_masked ? "Update Credentials" : "Set Credentials"}
+          </button>
         </span>
       </div>
 
@@ -231,6 +244,65 @@ function AccountCard({
               Apply Limits
             </button>
             {limitsCmd.lastReason && <span className="badge badge-red">{limitsCmd.lastReason}</span>}
+          </div>
+        </form>
+      )}
+
+      {showCredentials && (
+        <form
+          className="stack"
+          style={{ marginTop: 8 }}
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!apiKey || !apiSecret || !apiPassphrase) return;
+            credsCmd
+              .run({
+                type: "AccountSetCredentials",
+                account_id: a.id,
+                api_key: apiKey,
+                api_secret: apiSecret,
+                api_passphrase: apiPassphrase,
+              })
+              .then((res) => {
+                if (res?.accepted) {
+                  setApiKey("");
+                  setApiSecret("");
+                  setApiPassphrase("");
+                  setShowCredentials(false);
+                }
+              });
+          }}
+        >
+          <div className="field-grid">
+            <span className="k">API Key</span>
+            <input type="password" autoComplete="off" value={apiKey} onChange={(e) => setApiKey(e.target.value)} />
+            <span className="k">API Secret</span>
+            <input
+              type="password"
+              autoComplete="off"
+              value={apiSecret}
+              onChange={(e) => setApiSecret(e.target.value)}
+            />
+            <span className="k">API Passphrase</span>
+            <input
+              type="password"
+              autoComplete="off"
+              value={apiPassphrase}
+              onChange={(e) => setApiPassphrase(e.target.value)}
+            />
+          </div>
+          <div className="row">
+            <button
+              type="submit"
+              className="primary"
+              disabled={credsCmd.pending || !apiKey || !apiSecret || !apiPassphrase}
+            >
+              Save Credentials
+            </button>
+            <span className="dim" style={{ fontSize: 11 }}>
+              Encrypted at rest; never shown again after saving.
+            </span>
+            {credsCmd.lastReason && <span className="badge badge-red">{credsCmd.lastReason}</span>}
           </div>
         </form>
       )}
