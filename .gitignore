@@ -21,3 +21,7 @@ python/.pytest_cache/
 # misc
 .DS_Store
 *.log
+
+# generated locally by `python -m spreadforge.discovery` - a live market
+# snapshot, stale the moment it's written, never meant to be committed
+config/relationships/
