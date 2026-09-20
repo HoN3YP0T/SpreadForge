@@ -130,7 +130,9 @@ async fn main() -> anyhow::Result<()> {
             }
         }
         None => {
-            tracing::warn!("no DATABASE_URL configured - dashboard command audit will only reach tracing logs");
+            tracing::warn!(
+                "no DATABASE_URL configured - dashboard command audit will only reach tracing logs"
+            );
         }
     }
     let state = Arc::new(state);

@@ -79,14 +79,24 @@ async fn account_set_limits_exceeding_platform_ceiling_is_rejected_over_real_htt
     assert_eq!(body["outcome"]["accepted"], false);
     let reason = body["outcome"]["reason"].as_str().unwrap();
     assert!(reason.contains("max_order_size"), "reason was: {reason}");
-    assert!(reason.contains("exceeds platform ceiling"), "reason was: {reason}");
+    assert!(
+        reason.contains("exceeds platform ceiling"),
+        "reason was: {reason}"
+    );
 
     // And the rejected value must not have been applied - fetch state and
     // confirm the account's limits are unchanged from what AccountCreate set.
-    let state_resp = client.get(format!("http://{addr}/state")).send().await.unwrap();
+    let state_resp = client
+        .get(format!("http://{addr}/state"))
+        .send()
+        .await
+        .unwrap();
     let state_body: serde_json::Value = state_resp.json().await.unwrap();
     let account_limits = &state_body["accounts"][0]["risk_limits"]["max_order_size"];
-    assert_eq!(account_limits, "1000", "a rejected command must never be partially applied");
+    assert_eq!(
+        account_limits, "1000",
+        "a rejected command must never be partially applied"
+    );
 }
 
 #[tokio::test]

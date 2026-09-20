@@ -63,7 +63,11 @@ async fn state_snapshot_response_never_contains_a_secret_marker() {
             .unwrap();
     }
 
-    let resp = client.get(format!("http://{addr}/state")).send().await.unwrap();
+    let resp = client
+        .get(format!("http://{addr}/state"))
+        .send()
+        .await
+        .unwrap();
     let body = resp.text().await.unwrap();
     assert_no_secrets("GET /state", &body);
     // sanity check the test actually exercised non-trivial content, so an

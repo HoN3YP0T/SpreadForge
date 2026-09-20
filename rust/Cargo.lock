@@ -866,7 +866,10 @@ name = "hotpath"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "clap",
+ "rust_decimal",
+ "rust_decimal_macros",
  "serde_json",
  "spreadforge-arb",
  "spreadforge-book",
@@ -878,6 +881,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]

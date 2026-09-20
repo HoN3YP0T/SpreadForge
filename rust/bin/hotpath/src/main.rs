@@ -1,15 +1,18 @@
-//! hotpath: mode selection + LIVE-mode startup gating (Phase 10).
-//!
-//! Full pipeline orchestration (wiring feed -> book -> arb -> execution ->
-//! risk -> recon into one running loop) is beyond this phase's scope - see
-//! the project's phase list. What this binary does today is exactly what
-//! Phase 10 asks for: pick a mode from an explicit flag, and refuse to
-//! reach LIVE mode without both --confirm-live and a validly signed
-//! risk-limits file. This project never enables LIVE mode itself.
+//! hotpath: mode selection, LIVE-mode startup gating (Phase 10), and -
+//! when `--relationships-file` is given - the orchestrator loop that
+//! actually wires feed -> arb -> risk -> execution together (see
+//! `orchestrator.rs` and `docs/complete-guide.md` Section 4). Without
+//! that flag, every mode behaves exactly as before: pick a mode, enforce
+//! the LIVE gate, print one line, exit. This project never enables LIVE
+//! mode itself, and no real order gateway exists yet - LIVE mode still
+//! refuses to actually trade even once the gate passes (see below).
+
+mod orchestrator;
 
 use std::path::PathBuf;
 
 use clap::Parser;
+use rust_decimal::Decimal;
 use spreadforge_common::Mode;
 use spreadforge_risk::{gate_startup, SignedRiskLimits, StartupError};
 
@@ -52,14 +55,54 @@ struct Cli {
     confirm_live: bool,
 
     /// Path to a signed risk-limits JSON file (see
-    /// spreadforge_risk::live_gate::SignedRiskLimits). Required for LIVE mode.
+    /// spreadforge_risk::live_gate::SignedRiskLimits). Required for LIVE
+    /// mode's gate; for MONITOR/PAPER/SHADOW's orchestrator loop, only
+    /// the `.limits` field is used (the signature isn't checked outside
+    /// the LIVE gate) - see docs/configuration-guide.md Section 4.
     #[arg(long, env = "SPREADFORGE_RISK_LIMITS_FILE")]
     risk_limits_file: Option<PathBuf>,
+
+    /// Path to a relationships config file (written by
+    /// `python -m spreadforge.discovery`, see docs/complete-guide.md
+    /// Section 2.1). Providing this is what turns on the orchestrator
+    /// loop for MONITOR/PAPER/SHADOW modes - without it, every mode
+    /// behaves exactly as it did before this flag existed.
+    #[arg(long)]
+    relationships_file: Option<PathBuf>,
+
+    /// Size (in shares) to probe each relationship at when checking for
+    /// an opportunity, and the size actually traded if one's found.
+    #[arg(long, default_value = "10")]
+    probe_size: Decimal,
+
+    /// Minimum net edge (USDC) required before an opportunity is acted
+    /// on. See docs/complete-guide.md Section 2.3.
+    #[arg(long, default_value = "0.01")]
+    min_net_edge: Decimal,
+
+    /// Flat fee rate assumption in basis points - provisional, see
+    /// docs/polymarket-api-notes.md.
+    #[arg(long, default_value_t = 200)]
+    fee_rate_bps: u32,
+
+    /// Polymarket CLOB WebSocket URL. Same variable name documented (but
+    /// previously unused) in .env.example.
+    #[arg(long, env = "POLYMARKET_CLOB_WS_URL")]
+    ws_url: Option<String>,
+
+    /// Polymarket CLOB REST URL, for snapshot bootstrap/resync. Same
+    /// variable name documented (but previously unused) in .env.example.
+    #[arg(long, env = "POLYMARKET_CLOB_API_URL")]
+    rest_url: Option<String>,
 }
 
-fn main() -> anyhow::Result<()> {
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
         .init();
 
     let cli = Cli::parse();
@@ -103,9 +146,54 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
-    println!(
-        "spreadforge hotpath: mode={mode:?} - startup gate passed. \
-         Full feed/arb/execution/risk/recon pipeline wiring is beyond Phase 10's scope."
-    );
-    Ok(())
+    let Some(relationships_path) = &cli.relationships_file else {
+        println!(
+            "spreadforge hotpath: mode={mode:?} - startup gate passed. \
+             Pass --relationships-file to actually run the orchestrator loop \
+             (see docs/complete-guide.md Section 4); without it, this is only \
+             the mode/LIVE-gate check."
+        );
+        return Ok(());
+    };
+
+    if matches!(mode, Mode::Discovery) {
+        println!(
+            "spreadforge hotpath: mode=Discovery - startup gate passed. \
+             --relationships-file is ignored in DISCOVERY mode (no book/feed/execution \
+             runs in this mode by design); use --mode monitor or --mode paper to use it."
+        );
+        return Ok(());
+    }
+
+    if mode.is_live() {
+        eprintln!(
+            "refusing to run the orchestrator loop in LIVE mode: the startup gate passed, \
+             but no real signed-order gateway exists yet (see docs/complete-guide.md \
+             Section 4.4) - this binary can never place a real order, by construction, \
+             regardless of flags. Use --mode paper."
+        );
+        std::process::exit(1);
+    }
+
+    let relationships = orchestrator::load_relationship_config(relationships_path)?;
+    let risk_limits = orchestrator::load_risk_limits(cli.risk_limits_file.as_deref())?;
+    let arb_params = orchestrator::default_arb_params(cli.min_net_edge, cli.fee_rate_bps);
+    let probe_size = spreadforge_common::Size::new(cli.probe_size)
+        .map_err(|e| anyhow::anyhow!("invalid --probe-size: {e}"))?;
+
+    let config = orchestrator::OrchestratorConfig {
+        relationships,
+        risk_limits,
+        arb_params,
+        probe_size,
+        ws_url: cli
+            .ws_url
+            .unwrap_or_else(|| spreadforge_feed::ws::DEFAULT_CLOB_WS_URL.to_string()),
+        rest_url: cli
+            .rest_url
+            .unwrap_or_else(|| spreadforge_feed::rest::DEFAULT_CLOB_REST_URL.to_string()),
+        execute_trades: matches!(mode, Mode::Paper | Mode::Shadow),
+    };
+
+    orchestrator::run(config).await
 }

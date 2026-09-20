@@ -72,7 +72,10 @@ async fn a_command_triggered_event_reaches_a_real_websocket_client() {
         .await
         .unwrap();
     let create_body: serde_json::Value = create_resp.json().await.unwrap();
-    let account_id = create_body["outcome"]["account_id"].as_str().unwrap().to_string();
+    let account_id = create_body["outcome"]["account_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     let (mut ws, _resp) = connect_async(format!("ws://{addr}/ws/events"))
         .await

@@ -358,12 +358,17 @@ in `rust/accounts/src/model.rs`), not `Paper`/`Live`.
 ## Known gaps / honest limitations to revisit
 
 - `EmergencyHedge`/`EmergencyUnwind`/`Cancel` commands are accepted,
-  logged, and published as bus signals, but there is no running
-  orchestration loop yet (the base project's `bin/hotpath` never wired
-  feed->arb->execution->risk->recon into a live loop - that was explicitly
-  out of scope for the base build's Phase 10). These commands can't
-  actually act on a live trade until that orchestrator exists. Documented
-  in `command.rs`, not silently faked.
+  logged, and published as bus signals, but still can't actually act on a
+  live trade. Update: a real orchestration loop *does* now exist
+  (`rust/bin/hotpath/src/orchestrator.rs`, PAPER mode, verified against
+  Polymarket's real production WebSocket - see `docs/complete-guide.md`
+  Section 4) - the base build's Phase 10 gap this bullet originally
+  described is closed. What's still missing is the connection *between*
+  that loop and this dashboard: `hotpath` runs as its own standalone
+  process today, with its own in-memory `RiskState`/`KillSwitch`, not
+  inside `dashboard-bridge` and not reading its `AccountRegistry` - so
+  these three commands still have no live trade on this side of the
+  bridge to act on. Documented in `command.rs`, not silently faked.
 - The `accounts` table mirror `audit.rs` writes (see Step 4's audit-
   persistence entry above) is deliberately partial: only the four columns
   dashboard commands can change. `account_risk_limits`,

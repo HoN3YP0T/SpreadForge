@@ -128,7 +128,14 @@ mod tests {
                 Utc::now(),
             ))
             .unwrap();
-        state.registry.lock().unwrap().get_mut(&id).unwrap().balances.cash_balance = dec!(500);
+        state
+            .registry
+            .lock()
+            .unwrap()
+            .get_mut(&id)
+            .unwrap()
+            .balances
+            .cash_balance = dec!(500);
 
         let snapshot = build_snapshot(&state);
         assert_eq!(snapshot.accounts.len(), 1);
@@ -136,7 +143,13 @@ mod tests {
         assert!(!snapshot.accounts[0].kill_switch_global_tripped);
 
         let json = serde_json::to_string(&snapshot).unwrap();
-        for forbidden in ["api_key", "api_secret", "api_passphrase", "ciphertext", "nonce"] {
+        for forbidden in [
+            "api_key",
+            "api_secret",
+            "api_passphrase",
+            "ciphertext",
+            "nonce",
+        ] {
             assert!(
                 !json.contains(forbidden),
                 "snapshot JSON must never contain {forbidden}"

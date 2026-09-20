@@ -52,10 +52,33 @@ NegRiskAdapter — this is the structural basis for
 **WebSocket market channel** — `wss://ws-subscriptions-clob.polymarket.com/ws/market`.
 Subscribe: `{"assets_ids": [...], "type": "market"}`. Message types: `book`
 (full snapshot: `market`, `tokenId` (called `asset_id` in some docs
-revisions — **verify exact key name against a live message before Phase 3**),
-`bids[]`, `asks[]`, `hash`, `timestamp`), `price_change` (`priceChanges[]`
-with `tokenId`, `price`, `size`, `side`, `hash`, `bestBid`, `bestAsk`),
-`last_trade_price`, `tick_size_change`. Client sends `PING` every 10s.
+revisions), `bids[]`, `asks[]`, `hash`, `timestamp`), `price_change`
+(`priceChanges[]` with `tokenId`, `price`, `size`, `side`, `hash`, `bestBid`,
+`bestAsk`), `last_trade_price`, `tick_size_change`. Client sends `PING`
+every 10s.
+
+**Correction, confirmed against a real live connection** (2026-09-20,
+while building `rust/bin/hotpath/src/orchestrator.rs` - see
+`docs/complete-guide.md` Section 4): the docs text above undersold how
+wrong the discriminator field actually was. A real `book` message from
+production has **`"event_type": "book"`**, not `"type": "book"` - the docs
+research above only ever wrote `type` and never actually flagged that as
+uncertain, so this was a real bug, not just an unverified assumption.
+Likewise the real `price_change` message uses **`"price_changes"`**
+(snake_case), not `"priceChanges"`. Both are fixed in
+`rust/feed/src/wire.rs` (`#[serde(tag = "event_type", ...)]`, and
+`price_changes` as the primary field name with `priceChanges` kept as a
+defensive alias), each with a test built from the real captured payload,
+not a hand-written guess. `asset_id` (not `tokenId`) is confirmed correct
+as the primary key name for a `book` event, exactly as the alias already
+assumed. `tokenId`/`bestBid`/`bestAsk` inside `price_change` items were
+*not* re-confirmed this way (production sent `asset_id`/`best_bid`/
+`best_ask` instead in the one capture taken - `best_bid`/`best_ask` aren't
+modeled in `PriceChangeItem` yet, harmless since unknown fields are
+ignored, but worth adding if that data turns out to be useful).
+`last_trade_price`/`tick_size_change`'s message shapes remain entirely
+unverified against a live message - only `book` and `price_change` were
+seen in the one capture window used.
 
 **REST order book snapshot** — `docs.polymarket.com/api-reference/market-data/get-order-book`.
 `GET /book?token_id=...` on `https://clob.polymarket.com`, response

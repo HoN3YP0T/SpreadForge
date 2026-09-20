@@ -563,8 +563,13 @@ mod tests {
                 total_capital: dec!(1),
             },
         ];
-        let names: std::collections::HashSet<&str> = commands.iter().map(|c| c.type_name()).collect();
-        assert_eq!(names.len(), commands.len(), "every variant must have a distinct type_name");
+        let names: std::collections::HashSet<&str> =
+            commands.iter().map(|c| c.type_name()).collect();
+        assert_eq!(
+            names.len(),
+            commands.len(),
+            "every variant must have a distinct type_name"
+        );
     }
 
     #[test]

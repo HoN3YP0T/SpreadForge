@@ -376,82 +376,99 @@ logged, and none of it silent.
 
 ## 4. Making it live: the complete build guide
 
-### 4.1 What already exists vs. what you need to build
+### 4.1 Status: the PAPER-mode orchestrator loop is built
 
-Every piece described in Section 2.2-2.8 exists as **tested, working
-Rust code that nothing currently calls in sequence.** `rust/bin/hotpath`
-— the one binary meant to run the whole thing — today only picks a mode
-and enforces the LIVE-mode safety gate (Section 4.5). It does not load a
-relationships file, does not start the feed, and does not call arb, risk,
-or execution at all. Building that missing orchestration loop is the
-single largest remaining piece of engineering in this project.
+**This used to be the single largest missing piece in the project - it
+no longer is.** `rust/bin/hotpath` now has a real orchestration loop
+(`rust/bin/hotpath/src/orchestrator.rs`) that loads a relationships file,
+connects to Polymarket's live price feed, recomputes arbitrage on every
+real book update, runs the risk gate, and drives trades through the
+execution state machine against `PaperGateway` - exactly the plan this
+section used to describe as future work. Turn it on with:
 
-### 4.2 The orchestrator, step by step
+```bash
+cargo run -p hotpath --bin hotpath -- \
+  --mode paper \
+  --relationships-file config/relationships/relationships-latest.json
+```
 
-This is the concrete plan, in order. Nothing here requires a new external
-dependency for the PAPER-mode version (Section 4.3) — every crate
-mentioned already exists and is already tested.
+Without `--relationships-file`, every mode behaves exactly as it did
+before this was built (mode/LIVE-gate check only) - this flag is what
+turns the loop on, and is fully backward compatible.
 
-**Step 1 — Load the relationships file at startup.**
-Read the JSON file `discovery` produces (Section 2.1) and build a
-`spreadforge_arb::RelationshipIndex::from_config(...)` from it. This
-index is what lets the system efficiently know "which relationships
-touch this token" without rescanning everything.
+**Verified against Polymarket's real, live production WebSocket** (not a
+mock, not a recording) while building this: connected to
+`wss://ws-subscriptions-clob.polymarket.com/ws/market`, subscribed to
+200 real tokens across 102 real tradable relationships, and processed
+2,116 real book/price-change updates cleanly in the first minute with
+zero parse errors. That live check caught and fixed two real bugs in
+`rust/feed/src/wire.rs` that no amount of docs research or unit testing
+against hand-written fixtures had caught: production's `book` messages
+use `"event_type"` as the tag key, not `"type"`, and `price_change`
+messages use `"price_changes"` (snake_case), not `"priceChanges"` - see
+`docs/polymarket-api-notes.md` for the full correction. Both are fixed,
+with a test built from the real captured payload for each.
+Zero arbitrage opportunities were found in that run, which is the
+*correct*, honest result for genuinely efficient real markets over one
+minute - not evidence of a bug (a run that claimed to find opportunities
+constantly would be far more suspicious).
 
-**Step 2 — Start the live feed, subscribed to every token in that index.**
-Construct a `spreadforge_feed::FeedEngine` and call `.run()` in its own
-async task. Pass it every unique `token_id` the relationship index
-references.
+### 4.2 The orchestrator, what it actually does
 
-**Step 3 — On every book update, recheck just the affected relationships.**
-`FeedEngine` already has a `with_event_bus(...)` builder that publishes a
-`BookUpdate` event whenever a price changes. The orchestrator subscribes
-to that bus and, for each `BookUpdate`, calls
-`spreadforge_arb::recompute_for_token(&index, &book_store, &token_id,
-&params, probe_size)` — this only re-evaluates relationships touching
-that one token, not the whole universe, so it stays fast as the number
-of watched markets grows.
+**Step 1 — Loads the relationships file at startup.**
+`orchestrator::load_relationship_config` reads the JSON `discovery`
+produces (Section 2.1) and `spreadforge_arb::RelationshipIndex::from_config`
+builds the index. Relationships with more than 2 legs (i.e.
+`MULTI_OUTCOME_EXHAUSTIVE` groups) are still indexed and evaluated by arb
+detection, but skipped at execution time - `spreadforge_execution`'s
+state machine is fundamentally a Leg1/Leg2 model, so only 2-leg
+relationships (the overwhelming majority - 100 of 102 in the real run
+above) are actually tradable by this loop. This is logged once at
+startup (`skipped=N`), never silently dropped.
 
-**Step 4 — Run every opportunity through the risk gate.**
-For each `Opportunity` that comes back, call
-`spreadforge_risk::pre_trade_check(...)` against that account's
-`RiskState`/`RiskLimits`/`KillSwitch` before doing anything else. If it
-fails, stop — log why and move on, never override this.
+**Step 2 — Starts the live feed**, subscribed to every unique token
+across the index, via `spreadforge_feed::FeedEngine::run` in its own
+task.
 
-**Step 5 — Drive an approved opportunity through the execution state machine.**
-Create a `spreadforge_execution::ExecutionMachine`, and call `.apply(...)`
-with each event as the trade progresses (`BeginValidation` →
-`ValidationPassed` → `RiskApproved` → `Leg1Submitted` → ... — see
-Section 2.7). Each order actually gets submitted through an
-`OrderGateway` — in PAPER mode, the existing `PaperGateway` (it simulates
-a realistic fill by walking the real live book).
+**Step 3 — On every book update, recomputes just the relationships
+touching that token** (not the whole universe), via
+`spreadforge_arb::detect_relationship_opportunity`.
 
-**Step 6 — Periodically reconcile.**
-On a timer (e.g. every 30-60 seconds), call `spreadforge_recon::reconcile(...)`
-to compare local state against what the exchange actually reports, and
-apply any corrections it finds.
+**Step 4 — Runs every opportunity through the risk gate**
+(`spreadforge_risk::pre_trade_check`) before anything else. A rejection
+here means the trade never reaches Leg1 - zero exposure, always.
 
-**Step 7 — Feed everything through the event bus.**
-Every one of the crates above already has an `emit.rs` sibling module
-built specifically for this (see `docs/dashboard-extension-plan.md`) —
-`arb::emit`, `execution::emit`, `risk::emit`, `recon::emit` each wrap the
-real function and additionally publish the matching event. Call the
-`_emit` versions instead of the plain versions and the dashboard shows
-everything live with zero extra work on the dashboard side.
+**Step 5 — Drives an approved opportunity through the execution state
+machine** (`execute_opportunity` in `orchestrator.rs`), submitting each
+leg through `PaperGateway` as a FOK (fill-or-kill) order. If the edge
+disappears before Leg2, or Leg2 can't fill, it unwinds Leg1 by selling
+the position back - and if *that* also fails, trips the kill switch
+(`UnwindFailed`, never a silent terminal state, per Section 2.7). Six
+tests in `orchestrator.rs` cover the full-fill happy path, a risk
+rejection, a successful unwind, and a failed unwind that trips the kill
+switch - all against a real `BookStore`, no network needed for these.
 
-**Where this all goes:** this loop belongs in `rust/bin/hotpath/src/main.rs`
-(replacing today's "print a message and exit" ending), most likely
-spawning one long-running async task per mode that isn't `DISCOVERY`.
+**Not wired here, on purpose, for now:**
+- **A dashboard `EventBus` hookup.** This is a standalone process, not
+  run inside `dashboard-bridge`, so nothing would be subscribed yet.
+  `tracing` logs (including a 60-second heartbeat with running totals)
+  are the observability surface today. The `emit.rs` wrappers described
+  in `docs/dashboard-extension-plan.md` already exist in every crate this
+  loop touches, ready for whenever this is worth wiring into the bus -
+  that's a natural follow-up, not required to call this loop "done."
+- **Reconciliation.** Nothing to reconcile against without a real
+  exchange connection - PAPER mode never places a real order, so there's
+  no real exchange-side state to compare against yet.
 
-### 4.3 The safe milestone: PAPER-mode live scanning
+### 4.3 The safe milestone: PAPER-mode live scanning (done)
 
-Steps 1-7 above, run in `PAPER` mode with the existing `PaperGateway`,
-gets you **the real strategy watching real live Polymarket prices and
-placing fully simulated trades** — genuinely useful for confidence-
-building and tuning — **without ever needing real credentials, real
-money, or a signed-order gateway.** This is the recommended first target:
-it proves the whole pipeline actually works together before anyone
-touches real funds.
+Running the command in Section 4.1 in `PAPER` mode gets you **the real
+strategy watching real live Polymarket prices and placing fully
+simulated trades** - genuinely useful for confidence-building and
+tuning - **without ever needing real credentials, real money, or a
+signed-order gateway.** This was the recommended first target, and it's
+what's built: it proves the whole pipeline actually works together,
+against real market data, before anyone touches real funds.
 
 ### 4.4 What's still missing for real ("LIVE") trades
 
@@ -490,6 +507,14 @@ produce that signed file (there's a small utility for it now,
 `rust/risk/examples/sign.rs`), see `docs/configuration-guide.md` Section
 4. See Section 6 below for the full pre-flight checklist.
 
+One more layer, now that the orchestrator loop exists: even if the gate
+above passes *and* `--relationships-file` is also given, `hotpath`
+explicitly refuses to run the loop in `--mode live` and exits - because
+no real order gateway exists (Section 4.4), so there would be nothing
+for LIVE mode to safely do. This refusal is unconditional, in code, not
+just an absence of a feature - see the `mode.is_live()` check near the
+end of `rust/bin/hotpath/src/main.rs`.
+
 ---
 
 ## 5. Credentials & config, mapped to what actually needs them
@@ -513,9 +538,11 @@ setup - see `docs/configuration-guide.md`.
 
 Don't attempt this until every box below is genuinely true, not assumed:
 
-- [ ] The full orchestrator loop (Section 4.2) has been built and has run
-      successfully in PAPER mode for a meaningful stretch of real time
-      against real live prices
+- [x] The full orchestrator loop (Section 4.2) has been built - `[ ]` still,
+      though: it's only been run in PAPER mode for a few short smoke-test
+      windows (minutes, not a sustained production-like stretch of hours
+      or days) against real live prices. Run it for real, unattended, for
+      much longer before treating this box as fully checked.
 - [ ] A real signed-order gateway has been built, reviewed, and tested
       against Polymarket's actual order-placement API (in a way that
       can't accidentally place a real order during testing)

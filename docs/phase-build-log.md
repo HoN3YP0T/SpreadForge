@@ -192,7 +192,10 @@ For the dashboard/accounts/alerts extension built on top of this, see
 ## What comes after this log
 
 Everything above is the base system: trading-engine *pieces*, individually
-tested, never wired into one running live loop. The multi-account
-dashboard/accounts/alerts system built on top of it — which *is* fully
-wired together and runnable today — is documented separately in
-`docs/dashboard-extension-plan.md`.
+tested. The multi-account dashboard/accounts/alerts system built on top
+of it is documented separately in `docs/dashboard-extension-plan.md`.
+Those pieces were later wired into one running live loop
+(`rust/bin/hotpath/src/orchestrator.rs`, PAPER mode, verified against
+Polymarket's real production WebSocket) — see `docs/complete-guide.md`
+Section 4 for the full story; it's no longer accurate to say nothing
+connects them.

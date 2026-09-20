@@ -32,7 +32,8 @@ pub fn spawn_audit_write(
             }
         }
 
-        if let Err(e) = write_command_row(&pool, &command, &outcome, command_version, &actor).await {
+        if let Err(e) = write_command_row(&pool, &command, &outcome, command_version, &actor).await
+        {
             tracing::warn!(
                 error = %e,
                 command_type = command.type_name(),

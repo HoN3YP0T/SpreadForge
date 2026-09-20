@@ -428,7 +428,7 @@ mod tests {
 
     #[test]
     fn envelope_parses_single_object() {
-        let text = r#"{"type": "last_trade_price", "asset_id": "1", "price": "0.5", "size": "1", "side": "BUY"}"#;
+        let text = r#"{"event_type": "last_trade_price", "asset_id": "1", "price": "0.5", "size": "1", "side": "BUY"}"#;
         let events = parse_message_envelope(text);
         assert_eq!(events.len(), 1);
     }
@@ -436,8 +436,8 @@ mod tests {
     #[test]
     fn envelope_parses_array() {
         let text = r#"[
-            {"type": "last_trade_price", "asset_id": "1", "price": "0.5", "size": "1", "side": "BUY"},
-            {"type": "last_trade_price", "asset_id": "2", "price": "0.5", "size": "1", "side": "BUY"}
+            {"event_type": "last_trade_price", "asset_id": "1", "price": "0.5", "size": "1", "side": "BUY"},
+            {"event_type": "last_trade_price", "asset_id": "2", "price": "0.5", "size": "1", "side": "BUY"}
         ]"#;
         let events = parse_message_envelope(text);
         assert_eq!(events.len(), 2);

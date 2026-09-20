@@ -207,45 +207,40 @@ startup.
 
 ## 6. Making it actually watch the market live (not just the dashboard)
 
-Everything in Sections 1-5 gets the **dashboard and its database**
-running correctly. That's necessary but not sufficient — on its own it
-does **not** make the strategy watch real prices or detect real
-opportunities. That's a separate, currently-missing piece, and no
-setting or config file turns it on because it hasn't been built yet.
-This section is the short version of exactly what "it" is; the full
-step-by-step build plan (with real function names, in the right order)
-is `docs/complete-guide.md` Section 4 — read that section before
-starting, this is just the summary:
+**This is built now** - `rust/bin/hotpath` has a real orchestration loop
+(`rust/bin/hotpath/src/orchestrator.rs`): load a relationships file →
+start the live price feed → recheck relationships as prices move → run
+the risk gate → drive the trade state machine through `PaperGateway`.
+Turn it on with `--relationships-file`:
 
-1. `rust/bin/hotpath` today only checks which mode you asked for and
-   enforces the LIVE-mode gate — it does not connect to Polymarket, load
-   any markets, or run any strategy logic. Confirm this yourself:
-   ```bash
-   cargo run -p hotpath --bin hotpath -- --mode paper
-   ```
-   This exits almost immediately after printing one line — that's the
-   entire current behavior of "running the strategy" today, regardless
-   of mode.
-2. To make it actually scan the market, someone has to write the missing
-   orchestration loop inside that binary: load a relationships file →
-   start the live price feed → recheck relationships as prices move →
-   run the risk gate → drive the trade state machine → periodically
-   reconcile. Every one of those pieces already exists and is tested
-   individually (see `docs/complete-guide.md` Sections 2.1-2.8) — none of
-   them are wired together yet.
-3. **The safe, recommended first target**: build just enough of that loop
-   to run in `PAPER` mode with the existing `PaperGateway` (simulated
-   fills against the real live order book). This needs **no real
-   credentials, no signed-order gateway, and no new dependency** — see
-   `docs/complete-guide.md` Section 4.3. That's genuinely the fastest
-   path to "watching the live market for real."
-4. Only real ("LIVE") trades need the one piece that's actually missing
-   from the codebase entirely: a gateway that signs and submits a real
-   order (`docs/complete-guide.md` Section 4.4).
+```bash
+cargo run -p hotpath --bin hotpath -- \
+  --mode paper \
+  --relationships-file config/relationships/relationships-latest.json
+```
 
-If you want this loop built, say so explicitly — it's real new Rust code
-(not a config change), belongs in `rust/bin/hotpath/src/main.rs`, and is
-worth treating as its own task rather than folding into a docs request.
+Without that flag, every mode still behaves exactly as before (mode/
+LIVE-gate check only, prints one line, exits) - fully backward
+compatible. The full explanation of what the loop actually does, plus
+the real live-connection verification that caught and fixed two wire-
+format bugs along the way, is `docs/complete-guide.md` Section 4 - read
+that for the details; this section just points you at the command.
+
+**Useful flags** (all optional, sensible defaults if omitted):
+
+| Flag | What it does |
+|---|---|
+| `--probe-size` | Size to check/trade each relationship at (default `10`) |
+| `--min-net-edge` | Minimum edge (USDC) before acting (default `0.01`) |
+| `--fee-rate-bps` | Flat fee assumption, provisional (default `200`) |
+| `--risk-limits-file` | Same signed file Section 4 above produces - only `.limits` is used outside LIVE mode |
+| `--ws-url` / `--rest-url` | Override the Polymarket endpoints (also settable via the now-actually-used `POLYMARKET_CLOB_WS_URL`/`POLYMARKET_CLOB_API_URL` env vars) |
+
+Only real ("LIVE") trades still need the one piece that's genuinely
+missing from the codebase: a gateway that signs and submits a real order
+(`docs/complete-guide.md` Section 4.4) - `--mode live` refuses to run
+this loop even with a relationships file, in code, regardless of flags,
+until that exists.
 
 ---
 

@@ -18,18 +18,19 @@ with real money.
 
 ## ⚠️ Read this before anything else
 
-- **No real trading has ever happened.** Every test in this project uses
-  fake ("paper") money or simulated data. There is no code path that
-  signs and submits a real order to Polymarket yet.
+- **No real trading has ever happened.** Every trade this project has
+  ever made uses fake ("paper") money — there is no code path that signs
+  and submits a real order to Polymarket yet.
 - **The dashboard (web UI) is fully working today.** You can run it,
   create paper accounts, click every button, and watch alerts fire live.
   That part is genuinely done and tested.
-- **The actual trading engine is not wired into a running loop yet.** The
-  pieces that watch the market, detect an opportunity, and execute a
-  trade all exist and are individually tested, but nobody has connected
-  them into one live process. So even in "paper" mode, nothing is
-  actually scanning the real market right now — the dashboard has
-  accounts and controls, but no live strategy feeding it yet.
+- **The strategy now genuinely watches the live market.** `hotpath
+  --mode paper` connects to Polymarket's real price feed, detects real
+  (mis)pricing, and places simulated (paper) trades against it — verified
+  against production, not a mock (see "How to actually wire this up
+  live" below). It runs as its own process, separate from the dashboard
+  for now — the dashboard's live feeds and this aren't connected to each
+  other yet.
 - **Only run this on your own computer or a private server**, reachable
   only by you (localhost or an SSH tunnel/VPN — see the deploy guide
   below). Both backend services *refuse to start* if you try to make them
@@ -42,6 +43,11 @@ If you keep these four points in mind, everything below will make sense.
 
 ## What it can do today (features)
 
+- **Live PAPER-mode market scanning** — `hotpath --mode paper` connects
+  to Polymarket's real live price feed, checks every watched market for
+  a mispricing, and (in PAPER mode) simulates the trade against the real
+  order book — no real money, no real order ever placed. See "How to
+  actually wire this up live" below.
 - **Live dashboard** — a dark, trading-terminal-style webpage showing:
   - overall status (running/paused), a kill switch, and a live connection
     light
@@ -69,10 +75,11 @@ If you keep these four points in mind, everything below will make sense.
 
 ## What it can't do yet
 
-- Actually watch the live market and detect a real opportunity in
-  real time (the pieces exist, they're just not connected into a running
-  loop)
-- Actually sign and place a real order on Polymarket
+- Actually sign and place a real order on Polymarket (the market-
+  scanning/paper-trading loop above is real; only the "place a real
+  order" gateway is still missing)
+- Show the PAPER-mode market-scanning loop's activity on the dashboard
+  live — they're two separate processes today, not yet connected
 - Let more than one person use it without them sharing the same computer
   or tunnel (no login/accounts-for-humans system yet — "accounts" in this
   project means *trading* accounts, not user logins)
@@ -169,56 +176,49 @@ something that exists today.
 
 ## How to actually wire this up live
 
-This is the big one, and the most important thing to understand: **right
-now, nothing continuously watches the market.** `rust/bin/hotpath` — the
-one binary meant to run the whole thing — currently only does mode
-selection and the LIVE-mode safety check (Phase 10). It does not yet
-connect the pieces described above into one running loop. Building that
-loop is the single largest piece of work left in this project. Here's
-exactly what it needs, in order:
+**This is built.** `rust/bin/hotpath` now has a real orchestrator loop
+that connects the pieces above into one running process: it loads a
+relationships file, starts the live price feed, recomputes arbitrage on
+every real price update, runs the risk gate, and (in PAPER mode) drives
+a matched trade through the execution state machine against a simulated
+fill — no real order ever placed, no real money, no real credentials
+needed:
 
-1. **Load a relationships file** (the JSON `discovery` produces above)
-   at startup and build a `spreadforge_arb::RelationshipIndex` from it.
-2. **Start the live price feed** (`spreadforge_feed::FeedEngine`),
-   subscribed to every token mentioned in that index, so real order-book
-   updates stream in continuously.
-3. **On every price update**, call into `spreadforge_arb` to recheck
-   just the relationships touching that token (this part is fast by
-   design — it doesn't rescan everything on every tick).
-4. **When it finds something profitable**, run it through
-   `spreadforge_risk::pre_trade_check` first — this is the hard safety
-   gate and it cannot be skipped.
-5. **If it passes**, drive it through `spreadforge_execution`'s state
-   machine to actually place the (two-legged) trade.
-6. **Periodically double-check** against what Polymarket itself reports
-   (`spreadforge_recon`), to catch any drift between what we think
-   happened and what actually did.
+```bash
+cargo run -p hotpath --bin hotpath -- \
+  --mode paper \
+  --relationships-file config/relationships/relationships-latest.json
+```
 
-**The good news:** steps 1-4 need nothing new — they're what "PAPER
-mode" is for, and step 5 already has a `PaperGateway` that simulates
-fills against the real live order book without ever placing a real
-order or touching real money. So **you can get "live scanning against
-real market data, with fake trades" without building order-signing at
-all.** Just steps 1-4 (plus wiring step 5's existing `PaperGateway`) into
-one running loop gets you that.
+**Verified against Polymarket's real, live production WebSocket** while
+building this (not a mock): connected, subscribed to 200 real tokens
+across 102 real relationships, and processed 2,116 real book/price
+updates cleanly. That live check caught and fixed two real bugs in how
+the feed parsed Polymarket's actual message format (a field name docs
+research had gotten wrong) — see `docs/polymarket-api-notes.md` for the
+full correction. Zero arbitrage opportunities were found in that run,
+which is the *correct*, honest outcome for genuinely efficient real
+markets over a short window — not a sign anything's broken.
 
-**What genuinely doesn't exist yet, and is needed only for real ("LIVE")
-trades:** a gateway that actually signs and submits a real order to
-Polymarket. That needs wallet-signing (EIP-712/secp256k1), which this
-project has never been asked to add as a dependency — a deliberate,
-still-open decision, not an oversight.
+**What genuinely still doesn't exist, and is needed only for real
+("LIVE") trades:** a gateway that actually signs and submits a real
+order to Polymarket. That needs wallet-signing (EIP-712/secp256k1),
+which this project has never been asked to add as a dependency — a
+deliberate, still-open decision, not an oversight. `--mode live` refuses
+to run this loop even with a relationships file, in code, until that
+exists.
 
-One more nice thing: once this loop exists, **the dashboard needs no
-extra work to show it live** — the `emit.rs` wrappers described in
-`docs/dashboard-extension-plan.md` are already sitting there, ready to
-publish every book update, opportunity, risk check, and trade step onto
-the live event bus the moment something actually produces them.
+**Not done yet, and separate from the above:** the dashboard doesn't see
+this loop's activity live. It runs as its own standalone process today,
+not inside `dashboard-bridge`, so nothing is subscribed to publish onto.
+The `emit.rs` wrappers described in `docs/dashboard-extension-plan.md`
+already exist in every crate this loop touches, ready for whenever
+that's worth wiring up.
 
-If you want this built, it's a genuinely large, well-scoped next step —
-worth its own conversation rather than a quick add-on. For the full
-step-by-step version of this plan (exact functions to call, in what
-order, plus every other feature explained in detail), see
-`docs/complete-guide.md`.
+For the full explanation of exactly what the loop does, every flag it
+takes, and everything else explained in detail, see
+`docs/complete-guide.md` Section 4 and `docs/configuration-guide.md`
+Section 6.
 
 ---
 

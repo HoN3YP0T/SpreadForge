@@ -37,7 +37,7 @@ async fn engine_reconnects_after_the_server_drops_the_connection() {
                     return;
                 };
                 let book = serde_json::json!({
-                    "type": "book",
+                    "event_type": "book",
                     "market": "0xabc",
                     "asset_id": "111100",
                     "bids": [],
