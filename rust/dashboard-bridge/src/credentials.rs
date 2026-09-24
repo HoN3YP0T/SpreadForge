@@ -11,7 +11,7 @@
 
 use crate::command::CommandOutcome;
 use crate::state::BridgeState;
-use spreadforge_accounts::{mask_secret, Account, AccountCredentialsMasked, AccountMode};
+use spreadforge_accounts::{mask_secret, Account, AccountCredentialsMasked};
 use spreadforge_events::AccountId;
 
 #[allow(clippy::too_many_arguments)]
@@ -31,6 +31,19 @@ pub async fn apply_account_set_credentials(
     else {
         return CommandOutcome::rejected(format!("account {account_id} not found"));
     };
+
+    for (field, value) in [
+        ("api_key", api_key),
+        ("api_secret", api_secret),
+        ("api_passphrase", api_passphrase),
+    ] {
+        if value.trim().is_empty() {
+            return CommandOutcome::rejected(format!("{field} must not be empty"));
+        }
+        if value.len() > 1024 {
+            return CommandOutcome::rejected(format!("{field} is implausibly long (> 1024 bytes)"));
+        }
+    }
 
     let Some(secrets) = &state.secrets else {
         return CommandOutcome::rejected(
@@ -122,29 +135,7 @@ pub async fn apply_account_set_credentials(
 }
 
 async fn ensure_account_row(pool: &sqlx::PgPool, account: &Account) -> Result<(), sqlx::Error> {
-    let mode = match account.mode {
-        AccountMode::Paper => "PAPER",
-        AccountMode::Live => "LIVE",
-    };
-    sqlx::query(
-        "INSERT INTO accounts (id, label, mode, enabled, capital_allocation, created_at, updated_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, now()) \
-         ON CONFLICT (id) DO UPDATE SET \
-            label = EXCLUDED.label, \
-            mode = EXCLUDED.mode, \
-            enabled = EXCLUDED.enabled, \
-            capital_allocation = EXCLUDED.capital_allocation, \
-            updated_at = now()",
-    )
-    .bind(account.id)
-    .bind(&account.label)
-    .bind(mode)
-    .bind(account.enabled)
-    .bind(account.capital_allocation)
-    .bind(account.created_at)
-    .execute(pool)
-    .await?;
-    Ok(())
+    crate::audit::upsert_account_row(pool, account).await
 }
 
 #[cfg(test)]

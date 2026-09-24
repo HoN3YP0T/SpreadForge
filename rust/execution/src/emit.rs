@@ -33,6 +33,7 @@ pub fn apply_with_events(
         from: format!("{from:?}"),
         to: format!("{result:?}"),
         event: event_desc,
+        realized_pnl: None,
         at: spreadforge_common::FeedTimestamp::now().inner(),
     });
 

@@ -11,6 +11,7 @@ use futures_util::StreamExt;
 use serde_json::json;
 use spreadforge_events::Event;
 use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 
 #[tokio::test]
@@ -29,20 +30,14 @@ async fn a_directly_published_bus_event_reaches_a_real_websocket_client() {
     let published = Event::OpportunityRejected {
         relationship_id: "rel_ws_round_trip".into(),
         reason: "min_net_edge not met".into(),
+        stage: None,
+        account_id: None,
+        net_edge: None,
         at: chrono::Utc::now(),
     };
     state.bus.publish(published.clone());
 
-    let msg = tokio::time::timeout(std::time::Duration::from_secs(2), ws.next())
-        .await
-        .expect("timed out waiting for the event over the websocket")
-        .expect("stream ended unexpectedly")
-        .expect("websocket error");
-
-    let Message::Text(text) = msg else {
-        panic!("expected a text frame, got {msg:?}");
-    };
-    let received: Event = serde_json::from_str(&text).expect("event JSON must round-trip");
+    let received = next_non_status_event(&mut ws).await;
 
     match received {
         Event::OpportunityRejected {
@@ -55,6 +50,70 @@ async fn a_directly_published_bus_event_reaches_a_real_websocket_client() {
         }
         other => panic!("expected OpportunityRejected, got {other:?}"),
     }
+}
+
+/// The relay sends a `SystemStatus` frame on connect (and heartbeats); skip
+/// those and return the next real event.
+async fn next_non_status_event<S>(ws: &mut S) -> Event
+where
+    S: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    loop {
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(2), ws.next())
+            .await
+            .expect("timed out waiting for an event over the websocket")
+            .expect("stream ended unexpectedly")
+            .expect("websocket error");
+        let Message::Text(text) = msg else {
+            panic!("expected a text frame, got {msg:?}");
+        };
+        let event: Event = serde_json::from_str(&text).expect("event JSON must round-trip");
+        if !matches!(event, Event::SystemStatus { .. }) {
+            return event;
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_stream_opens_with_the_current_system_status() {
+    let (addr, _state) = common::spawn_server().await;
+    let (mut ws, _resp) = connect_async(format!("ws://{addr}/ws/events"))
+        .await
+        .expect("failed to connect to /ws/events");
+    let msg = tokio::time::timeout(std::time::Duration::from_secs(2), ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let Message::Text(text) = msg else {
+        panic!("expected text");
+    };
+    match serde_json::from_str::<Event>(&text).unwrap() {
+        Event::SystemStatus { status, .. } => {
+            assert_eq!(status["trading_status"], "PAUSED");
+            assert_eq!(status["orchestrator"]["configured"], false);
+            assert!(status["feed"].is_null());
+        }
+        other => panic!("expected SystemStatus first, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_cross_origin_websocket_is_refused() {
+    let (addr, _state) = common::spawn_server().await;
+    let mut req = format!("ws://{addr}/ws/events")
+        .into_client_request()
+        .unwrap();
+    req.headers_mut()
+        .insert("Origin", "https://evil.example.com".parse().unwrap());
+    assert!(connect_async(req).await.is_err());
+
+    let mut ok = format!("ws://{addr}/ws/events")
+        .into_client_request()
+        .unwrap();
+    ok.headers_mut()
+        .insert("Origin", "http://127.0.0.1:5173".parse().unwrap());
+    assert!(connect_async(ok).await.is_ok());
 }
 
 #[tokio::test]
@@ -89,16 +148,7 @@ async fn a_command_triggered_event_reaches_a_real_websocket_client() {
         .await
         .unwrap();
 
-    let msg = tokio::time::timeout(std::time::Duration::from_secs(2), ws.next())
-        .await
-        .expect("timed out waiting for KillSwitchTriggered over the websocket")
-        .expect("stream ended unexpectedly")
-        .expect("websocket error");
-
-    let Message::Text(text) = msg else {
-        panic!("expected a text frame, got {msg:?}");
-    };
-    let received: Event = serde_json::from_str(&text).expect("event JSON must round-trip");
+    let received = next_non_status_event(&mut ws).await;
 
     match received {
         Event::KillSwitchTriggered {

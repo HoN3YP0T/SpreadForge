@@ -5,7 +5,7 @@
 //! so one account's mutation can only ever touch its own map entry.
 
 use crate::secrets::EncryptedSecret;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use spreadforge_common::TokenId;
@@ -62,15 +62,48 @@ pub struct AccountCredentialsMasked {
     pub api_key_masked: String,
 }
 
+/// An account's ledger. For a PAPER account this is a complete, internally
+/// consistent simulated ledger (see `docs/complete-guide.md`):
+///
+/// - `cash_balance` starts at the account's capital allocation, moves by
+///   every (simulated) fill's notional and fee, and by any later change to
+///   the allocation.
+/// - `position_value` is the *booked* value of positions still held: the
+///   settlement value locked in by every completed arb (a complete set
+///   redeems for exactly that amount at resolution, or via an on-chain
+///   merge before it), and zero for any residual one-sided exposure left by
+///   a failed unwind - the same conservative mark the risk module books as
+///   that trade's loss. Nothing here is marked to a live price.
+/// - `equity() = cash_balance + position_value + unrealized_pnl`, so
+///   `equity - capital_allocation` always equals `realized_pnl_total` for a
+///   paper ledger - every number the dashboard shows can be reconciled.
+///
+/// A LIVE account has no exchange balance sync yet, so its ledger is never
+/// populated and must not be presented as a real balance (see
+/// `AccountContext::balance_source`).
 #[derive(Debug, Clone, Default)]
 pub struct AccountBalances {
     pub cash_balance: Decimal,
     pub positions: HashMap<TokenId, Decimal>,
+    /// Realized P&L for `pnl_day` (UTC) - read it through
+    /// `realized_pnl_today_at`, which returns zero once the day has rolled.
     pub realized_pnl_today: Decimal,
     pub unrealized_pnl: Decimal,
+    pub position_value: Decimal,
+    pub realized_pnl_total: Decimal,
+    pub fees_paid: Decimal,
+    pub pnl_day: Option<NaiveDate>,
 }
 
 impl AccountBalances {
+    /// A fresh ledger funded with `capital`.
+    pub fn funded(capital: Decimal) -> Self {
+        Self {
+            cash_balance: capital,
+            ..Self::default()
+        }
+    }
+
     pub fn position(&self, token_id: &TokenId) -> Decimal {
         self.positions
             .get(token_id)
@@ -79,12 +112,46 @@ impl AccountBalances {
     }
 
     pub fn apply_fill(&mut self, token_id: TokenId, signed_size: Decimal, cash_delta: Decimal) {
-        *self.positions.entry(token_id).or_insert(Decimal::ZERO) += signed_size;
+        let entry = self
+            .positions
+            .entry(token_id.clone())
+            .or_insert(Decimal::ZERO);
+        *entry += signed_size;
+        if entry.is_zero() {
+            self.positions.remove(&token_id);
+        }
         self.cash_balance += cash_delta;
     }
 
+    /// Records a fill's fee (already included in the `cash_delta` passed to
+    /// `apply_fill` by callers that charge it).
+    pub fn record_fee(&mut self, fee: Decimal) {
+        self.fees_paid += fee;
+    }
+
+    /// Books realized P&L against the UTC day of `now`, rolling
+    /// `realized_pnl_today` over first if the day has changed.
+    pub fn record_realized(&mut self, pnl: Decimal, now: DateTime<Utc>) {
+        let today = now.date_naive();
+        if self.pnl_day != Some(today) {
+            self.pnl_day = Some(today);
+            self.realized_pnl_today = Decimal::ZERO;
+        }
+        self.realized_pnl_today += pnl;
+        self.realized_pnl_total += pnl;
+    }
+
+    /// Today's realized P&L as of `now` - zero if nothing was booked today.
+    pub fn realized_pnl_today_at(&self, now: DateTime<Utc>) -> Decimal {
+        if self.pnl_day == Some(now.date_naive()) {
+            self.realized_pnl_today
+        } else {
+            Decimal::ZERO
+        }
+    }
+
     pub fn equity(&self) -> Decimal {
-        self.cash_balance + self.unrealized_pnl
+        self.cash_balance + self.position_value + self.unrealized_pnl
     }
 }
 
@@ -110,16 +177,65 @@ pub struct AccountContext {
     pub credentials_masked: Option<AccountCredentialsMasked>,
 }
 
+/// Where an account's displayed balances come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum BalanceSource {
+    /// The bridge's own simulated ledger - authoritative for PAPER trading.
+    PaperLedger,
+    /// No source exists: LIVE accounts have no exchange balance sync yet,
+    /// so no balance may be displayed as if it were real.
+    Unavailable,
+}
+
 impl AccountContext {
+    /// A PAPER account starts with its capital allocation as cash; a LIVE
+    /// account's ledger stays empty (see `BalanceSource::Unavailable`).
     pub fn new(account: Account, risk_limits: RiskLimits, now: DateTime<Utc>) -> Self {
+        let balances = match account.mode {
+            AccountMode::Paper => AccountBalances::funded(account.capital_allocation),
+            AccountMode::Live => AccountBalances::default(),
+        };
         Self {
             account,
             risk_limits,
             risk_state: RiskState::new(now),
             kill_switch: KillSwitch::new(),
-            balances: AccountBalances::default(),
+            balances,
             credentials_masked: None,
         }
+    }
+
+    pub fn balance_source(&self) -> BalanceSource {
+        match self.account.mode {
+            AccountMode::Paper => BalanceSource::PaperLedger,
+            AccountMode::Live => BalanceSource::Unavailable,
+        }
+    }
+
+    /// Changes the capital allocation, moving the same delta into/out of
+    /// the paper cash balance. Refuses (leaving everything unchanged) if
+    /// that would leave negative cash - capital already committed to
+    /// positions can't be withdrawn by re-allocating.
+    pub fn set_capital_allocation(&mut self, amount: Decimal) -> Result<(), String> {
+        if amount < Decimal::ZERO {
+            return Err(format!("capital allocation {amount} must be >= 0"));
+        }
+        if self.account.mode == AccountMode::Paper {
+            let delta = amount - self.account.capital_allocation;
+            let new_cash = self.balances.cash_balance + delta;
+            if new_cash < Decimal::ZERO {
+                return Err(format!(
+                    "allocation {amount} for account {} would leave negative cash ({new_cash}): \
+                     {} is already committed to positions",
+                    self.account.id,
+                    self.account.capital_allocation - self.balances.cash_balance
+                ));
+            }
+            self.balances.cash_balance = new_cash;
+        }
+        self.account.capital_allocation = amount;
+        Ok(())
     }
 }
 
@@ -236,9 +352,10 @@ mod tests {
 
         assert!(!registry.get(&id_a).unwrap().account.enabled);
         assert!(registry.get(&id_b).unwrap().account.enabled);
+        // b's ledger is untouched: still exactly its funded capital.
         assert_eq!(
             registry.get(&id_b).unwrap().balances.cash_balance,
-            Decimal::ZERO
+            dec!(10000)
         );
     }
 
@@ -273,6 +390,59 @@ mod tests {
             .unwrap()
             .kill_switch
             .is_globally_tripped());
+    }
+
+    #[test]
+    fn a_paper_account_is_funded_with_its_capital_and_a_live_one_is_not() {
+        let paper = AccountContext::new(account("p"), limits(), Utc::now());
+        assert_eq!(paper.balances.cash_balance, dec!(10000));
+        assert_eq!(paper.balance_source(), BalanceSource::PaperLedger);
+
+        let mut live_acct = account("l");
+        live_acct.mode = AccountMode::Live;
+        let live = AccountContext::new(live_acct, limits(), Utc::now());
+        assert_eq!(live.balances.cash_balance, Decimal::ZERO);
+        assert_eq!(live.balance_source(), BalanceSource::Unavailable);
+    }
+
+    #[test]
+    fn reallocating_capital_moves_cash_by_the_delta_and_never_below_zero() {
+        let mut ctx = AccountContext::new(account("a"), limits(), Utc::now());
+        // Commit 6000 of the 10000 to positions.
+        ctx.balances
+            .apply_fill(TokenId::from("t"), dec!(100), dec!(-6000));
+        ctx.set_capital_allocation(dec!(12000)).unwrap();
+        assert_eq!(ctx.balances.cash_balance, dec!(6000));
+        assert_eq!(ctx.account.capital_allocation, dec!(12000));
+
+        // Reducing to 5000 would need 7000 back out of 6000 cash - refused,
+        // and nothing changes.
+        assert!(ctx.set_capital_allocation(dec!(5000)).is_err());
+        assert_eq!(ctx.balances.cash_balance, dec!(6000));
+        assert_eq!(ctx.account.capital_allocation, dec!(12000));
+        assert!(ctx.set_capital_allocation(dec!(-1)).is_err());
+    }
+
+    #[test]
+    fn realized_pnl_today_rolls_over_at_the_utc_day_boundary_but_the_total_does_not() {
+        let mut b = AccountBalances::funded(dec!(100));
+        let day1 = Utc::now();
+        b.record_realized(dec!(2), day1);
+        assert_eq!(b.realized_pnl_today_at(day1), dec!(2));
+        let day2 = day1 + chrono::Duration::days(1);
+        assert_eq!(b.realized_pnl_today_at(day2), Decimal::ZERO);
+        b.record_realized(dec!(-1), day2);
+        assert_eq!(b.realized_pnl_today_at(day2), dec!(-1));
+        assert_eq!(b.realized_pnl_total, dec!(1));
+    }
+
+    #[test]
+    fn a_position_closed_back_to_zero_is_removed_from_the_ledger() {
+        let mut b = AccountBalances::funded(dec!(100));
+        b.apply_fill(TokenId::from("t"), dec!(10), dec!(-4));
+        b.apply_fill(TokenId::from("t"), dec!(-10), dec!(3.9));
+        assert!(b.positions.is_empty());
+        assert_eq!(b.cash_balance, dec!(99.9));
     }
 
     #[test]

@@ -13,6 +13,6 @@ pub use allocator::{
 };
 pub use model::{
     Account, AccountBalances, AccountContext, AccountCredentials, AccountCredentialsMasked,
-    AccountError, AccountMode, AccountRegistry,
+    AccountError, AccountMode, AccountRegistry, BalanceSource,
 };
 pub use secrets::{mask_secret, EncryptedSecret, SecretsError, SecretsManager};

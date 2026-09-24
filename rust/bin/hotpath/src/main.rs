@@ -84,10 +84,17 @@ struct Cli {
     #[arg(long, default_value = "0.01")]
     min_net_edge: Decimal,
 
-    /// Flat fee rate assumption in basis points - provisional, see
-    /// docs/polymarket-api-notes.md.
-    #[arg(long, default_value_t = 200)]
+    /// Taker fee rate (bps) assumed for markets whose own rate isn't in the
+    /// relationships file (discovery records each market's real rate). The
+    /// default is the highest documented Polymarket category rate (7%), so
+    /// an unknown fee can never make an edge look bigger than it is.
+    #[arg(long, default_value_t = spreadforge_orchestrator::CONSERVATIVE_DEFAULT_FEE_RATE_BPS)]
     fee_rate_bps: u32,
+
+    /// Simulated starting capital (USDC) for the standalone PAPER account.
+    /// Trades that would need more cash than the account has are refused.
+    #[arg(long, default_value = "10000")]
+    paper_capital: Decimal,
 
     /// Polymarket CLOB WebSocket URL. Same variable name documented (but
     /// previously unused) in .env.example.
@@ -179,18 +186,28 @@ async fn main() -> anyhow::Result<()> {
         std::process::exit(1);
     }
 
-    let relationships = spreadforge_orchestrator::load_relationship_config(relationships_path)?;
+    let relationships = spreadforge_orchestrator::load_relationships(relationships_path)?;
     let risk_limits = spreadforge_orchestrator::load_risk_limits(cli.risk_limits_file.as_deref())?;
-    let arb_params =
-        spreadforge_orchestrator::default_arb_params(cli.min_net_edge, cli.fee_rate_bps);
     let probe_size = spreadforge_common::Size::new(cli.probe_size)
         .map_err(|e| anyhow::anyhow!("invalid --probe-size: {e}"))?;
+    if probe_size.is_zero() {
+        anyhow::bail!("--probe-size must be > 0");
+    }
+    if cli.paper_capital < Decimal::ZERO {
+        anyhow::bail!("--paper-capital must be >= 0");
+    }
+    let strategy = spreadforge_orchestrator::StrategySettings {
+        min_net_edge: cli.min_net_edge,
+        ..Default::default()
+    };
 
     let config = spreadforge_orchestrator::OrchestratorConfig {
         relationships,
         risk_limits,
-        arb_params,
+        strategy,
+        default_fee_rate_bps: cli.fee_rate_bps,
         probe_size,
+        paper_capital: cli.paper_capital,
         ws_url: cli
             .ws_url
             .unwrap_or_else(|| spreadforge_orchestrator::DEFAULT_CLOB_WS_URL.to_string()),

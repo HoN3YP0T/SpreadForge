@@ -56,14 +56,18 @@ struct Cli {
     #[arg(long, default_value = "10")]
     probe_size: Decimal,
 
-    /// Minimum net edge (USDC) required before an opportunity is acted
-    /// on. See docs/complete-guide.md Section 2.3.
+    /// Initial minimum net edge (USDC) required before an opportunity is
+    /// acted on. Seeds the dashboard's `min_net_edge` threshold - the value
+    /// shown there is always the one the running loop uses, and can be
+    /// changed live via StrategySetThresholds.
     #[arg(long, default_value = "0.01")]
     min_net_edge: Decimal,
 
-    /// Flat fee rate assumption in basis points - provisional, see
-    /// docs/polymarket-api-notes.md.
-    #[arg(long, default_value_t = 200)]
+    /// Taker fee rate (bps) assumed for markets whose own rate isn't in the
+    /// relationships file (discovery records each market's real rate). The
+    /// default is the highest documented Polymarket category rate (7%), so
+    /// an unknown fee can never make an edge look bigger than it is.
+    #[arg(long, default_value_t = spreadforge_orchestrator::CONSERVATIVE_DEFAULT_FEE_RATE_BPS)]
     fee_rate_bps: u32,
 
     /// Polymarket CLOB WebSocket URL. Same variable name documented (but
@@ -91,10 +95,28 @@ fn default_ceilings() -> RiskLimits {
     }
 }
 
+/// Why a secrets master key is unacceptable, if it is.
+fn master_key_problem(key: &str) -> Option<&'static str> {
+    let key = key.trim();
+    if key.is_empty() {
+        return Some("empty");
+    }
+    if key.contains("changeme") || key.contains("change_me") || key.contains("do_not_commit") {
+        return Some("still the .env.example placeholder");
+    }
+    if key.len() < 32 {
+        return Some("shorter than 32 characters");
+    }
+    None
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
         .init();
 
     let cli = Cli::parse();
@@ -147,7 +169,25 @@ async fn main() -> anyhow::Result<()> {
         max_participation_pct: Decimal::from(75),
     };
 
-    let mut state = BridgeState::new(EventBus::default(), ceilings, live_mode_unlocked);
+    if cli.min_net_edge < Decimal::ZERO {
+        anyhow::bail!("--min-net-edge must be >= 0");
+    }
+    let probe_size =
+        Size::new(cli.probe_size).map_err(|e| anyhow::anyhow!("invalid --probe-size: {e}"))?;
+    if probe_size.is_zero() {
+        anyhow::bail!("--probe-size must be > 0");
+    }
+    let strategy = spreadforge_orchestrator::StrategySettings {
+        min_net_edge: cli.min_net_edge,
+        max_order_size: Decimal::min(
+            spreadforge_orchestrator::StrategySettings::default().max_order_size,
+            ceilings.account_limits.max_order_size.raw(),
+        ),
+        ..Default::default()
+    };
+
+    let mut state =
+        BridgeState::with_strategy(EventBus::default(), ceilings, live_mode_unlocked, strategy);
     match &cli.database_url {
         Some(url) => {
             // connect_lazy never blocks startup or fails here on a
@@ -173,14 +213,24 @@ async fn main() -> anyhow::Result<()> {
     }
 
     match std::env::var("SPREADFORGE_SECRETS_MASTER_KEY") {
-        Ok(key_material) => {
-            tracing::info!(
-                "SPREADFORGE_SECRETS_MASTER_KEY configured - AccountSetCredentials is available"
-            );
-            state = state.with_secrets_manager(
-                spreadforge_accounts::SecretsManager::from_key_material(&key_material),
-            );
-        }
+        Ok(key_material) => match master_key_problem(&key_material) {
+            None => {
+                tracing::info!(
+                    "SPREADFORGE_SECRETS_MASTER_KEY configured - AccountSetCredentials is available"
+                );
+                state = state.with_secrets_manager(
+                    spreadforge_accounts::SecretsManager::from_key_material(&key_material),
+                );
+            }
+            Some(problem) => {
+                // Encrypting real credentials under a guessable key would be
+                // worse than not storing them: refuse, loudly.
+                tracing::error!(
+                    "SPREADFORGE_SECRETS_MASTER_KEY rejected ({problem}) - AccountSetCredentials \
+                     will refuse every request. Generate one with e.g. `openssl rand -base64 32`."
+                );
+            }
+        },
         Err(_) => {
             tracing::warn!(
                 "no SPREADFORGE_SECRETS_MASTER_KEY configured - AccountSetCredentials will reject every request"
@@ -212,43 +262,66 @@ async fn main() -> anyhow::Result<()> {
     let state = Arc::new(state);
 
     if let Some(path) = &cli.relationships_file {
-        let relationships = spreadforge_orchestrator::load_relationship_config(path)?;
-        let arb_params =
-            spreadforge_orchestrator::default_arb_params(cli.min_net_edge, cli.fee_rate_bps);
-        let probe_size =
-            Size::new(cli.probe_size).map_err(|e| anyhow::anyhow!("invalid --probe-size: {e}"))?;
-        let embedded_config = spreadforge_orchestrator::EmbeddedConfig {
-            relationships,
-            arb_params,
-            probe_size,
-            ws_url: cli
-                .ws_url
-                .clone()
-                .unwrap_or_else(|| spreadforge_orchestrator::DEFAULT_CLOB_WS_URL.to_string()),
-            rest_url: cli
-                .rest_url
-                .clone()
-                .unwrap_or_else(|| spreadforge_orchestrator::DEFAULT_CLOB_REST_URL.to_string()),
+        // Load and validate up front: a missing, malformed, or empty
+        // relationships file is a startup error, not a background task that
+        // quietly dies while the dashboard reports "running".
+        let loaded = spreadforge_orchestrator::load_relationships(path)?;
+        let prepared =
+            spreadforge_orchestrator::prepare_relationships(loaded, probe_size, cli.fee_rate_bps)?;
+        let _ = state.relationships.set(prepared.catalog.clone());
+        state
+            .orchestrator_configured
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let mut handles = spreadforge_orchestrator::EmbeddedHandles {
+            registry: state.registry.clone(),
+            bus: state.bus.clone(),
+            execute_enabled: state.execute_enabled.clone(),
+            stats: state.orchestrator_stats.clone(),
+            strategy: state.strategy.clone(),
+            store: state.book_store.clone(),
+            feed_status: state.feed_status.clone(),
+            persist: None,
         };
-        let registry = state.registry.clone();
-        let bus = state.bus.clone();
-        let execute_enabled = state.execute_enabled.clone();
+        if let Some(pool) = &state.audit_pool {
+            handles.persist = Some(spreadforge_dashboard_bridge::spawn_trade_writer(
+                state.clone(),
+                pool.clone(),
+            ));
+            tracing::info!("paper trade history will persist to Postgres");
+        }
+        let ws_url = cli
+            .ws_url
+            .clone()
+            .unwrap_or_else(|| spreadforge_orchestrator::DEFAULT_CLOB_WS_URL.to_string());
+        let rest_url = cli
+            .rest_url
+            .clone()
+            .unwrap_or_else(|| spreadforge_orchestrator::DEFAULT_CLOB_REST_URL.to_string());
         let stats = state.orchestrator_stats.clone();
+        let task = tokio::spawn(spreadforge_orchestrator::run_prepared(
+            prepared, probe_size, ws_url, rest_url, handles,
+        ));
+        // Supervisor: whatever way the loop ends - error, or a panic - the
+        // dashboard must show it stopped, with the reason, rather than keep
+        // reporting "running".
         tokio::spawn(async move {
-            if let Err(e) = spreadforge_orchestrator::run_embedded(
-                embedded_config,
-                registry,
-                bus,
-                execute_enabled,
-                stats,
-            )
-            .await
-            {
-                tracing::error!(error = %e, "embedded orchestrator loop exited with an error");
-            }
+            let reason = match task.await {
+                Ok(Ok(())) => "orchestrator loop exited".to_string(),
+                Ok(Err(e)) => format!("orchestrator loop failed: {e}"),
+                Err(e) if e.is_panic() => "orchestrator loop panicked".to_string(),
+                Err(e) => format!("orchestrator loop aborted: {e}"),
+            };
+            tracing::error!(reason, "embedded orchestrator stopped");
+            stats
+                .running
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            stats.set_error(reason);
         });
         tracing::info!("embedded PAPER-mode orchestrator loop starting");
     }
+
+    server::spawn_status_heartbeat(state.clone(), server::STATUS_HEARTBEAT_INTERVAL);
 
     let app = server::build_router(state);
 

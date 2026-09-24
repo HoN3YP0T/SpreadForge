@@ -9,6 +9,7 @@
 pub mod audit;
 pub mod command;
 pub mod credentials;
+pub mod persist;
 pub mod reload;
 pub mod server;
 pub mod snapshot;
@@ -16,6 +17,10 @@ pub mod state;
 
 pub use command::{validate_and_apply, CommandOutcome, DashboardCommand};
 pub use credentials::apply_account_set_credentials;
+pub use persist::spawn_trade_writer;
 pub use reload::load_accounts_from_db;
-pub use snapshot::{build_snapshot, AccountSnapshot, OrchestratorSnapshot, StateSnapshot};
+pub use snapshot::{
+    build_snapshot, build_system_status, AccountSnapshot, OrchestratorSnapshot, StateSnapshot,
+    SystemStatus,
+};
 pub use state::{BridgeState, PlatformCeilings, StrategyThresholds, TradingStatus};

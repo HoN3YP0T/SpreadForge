@@ -1,27 +1,126 @@
 //! axum HTTP+WS server: `POST /command` (the one validated/atomic command
-//! path) and `GET /ws/events` (the bus relay). Both are thin - all real
-//! logic lives in `command.rs` and `spreadforge_events`.
+//! path), `GET /state` + `GET /ws/events` (snapshot + live deltas), and
+//! read-only `GET /status`, `GET /books`, `GET /relationships`. All real
+//! logic lives in `command.rs`, `snapshot.rs` and `spreadforge_events`.
+//!
+//! Every request passes `request_guard`: the bridge only ever serves
+//! loopback clients (`main.rs` refuses to bind anything else), but a
+//! browser on the same machine can still be made to talk to it - by a
+//! malicious page opening a WebSocket (browsers don't apply CORS to
+//! WebSockets) or via DNS rebinding. So a request whose `Host` isn't a
+//! loopback name, or that carries a non-loopback `Origin`, is refused.
+//! Extra names can be allowed via `DASHBOARD_ALLOWED_HOSTS` /
+//! `DASHBOARD_ALLOWED_ORIGINS` (comma-separated).
 
 use crate::audit::spawn_audit_write;
-use crate::command::{validate_and_apply, CommandOutcome, DashboardCommand};
+use crate::command::{validate_and_apply, validate_text, CommandOutcome, DashboardCommand};
 use crate::credentials::apply_account_set_credentials;
-use crate::snapshot::{build_snapshot, StateSnapshot};
+use crate::snapshot::{
+    build_books, build_snapshot, build_system_status, BookTop, StateSnapshot, SystemStatus,
+};
 use crate::state::BridgeState;
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
-use axum::extract::State;
-use axum::response::IntoResponse;
+use axum::extract::{Request, State};
+use axum::http::{header, StatusCode};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use spreadforge_events::Event;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+pub const MAX_ACTOR_LEN: usize = 128;
+/// Cadence of the `SystemStatus` heartbeat on the event stream.
+pub const STATUS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
 
 pub fn build_router(state: Arc<BridgeState>) -> Router {
     Router::new()
         .route("/command", post(command_handler))
         .route("/state", get(state_handler))
+        .route("/status", get(status_handler))
+        .route("/books", get(books_handler))
+        .route("/relationships", get(relationships_handler))
         .route("/ws/events", get(ws_handler))
         .route("/health", get(health_handler))
+        .layer(axum::middleware::from_fn(request_guard))
         .with_state(state)
+}
+
+fn env_list(var: &str) -> Vec<String> {
+    std::env::var(var)
+        .unwrap_or_default()
+        .split(',')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn allowed_hosts() -> &'static Vec<String> {
+    static HOSTS: OnceLock<Vec<String>> = OnceLock::new();
+    HOSTS.get_or_init(|| env_list("DASHBOARD_ALLOWED_HOSTS"))
+}
+
+fn allowed_origins() -> &'static Vec<String> {
+    static ORIGINS: OnceLock<Vec<String>> = OnceLock::new();
+    ORIGINS.get_or_init(|| env_list("DASHBOARD_ALLOWED_ORIGINS"))
+}
+
+fn is_loopback_name(host: &str) -> bool {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host == "localhost"
+        || host
+            .parse::<std::net::IpAddr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false)
+}
+
+/// `host[:port]` -> `host` (IPv6 literals keep their brackets stripped).
+fn strip_port(authority: &str) -> &str {
+    if let Some(rest) = authority.strip_prefix('[') {
+        return rest.split(']').next().unwrap_or(rest);
+    }
+    match authority.rsplit_once(':') {
+        Some((host, port)) if port.chars().all(|c| c.is_ascii_digit()) => host,
+        _ => authority,
+    }
+}
+
+pub fn host_allowed(host_header: &str) -> bool {
+    let host = strip_port(host_header.trim()).to_ascii_lowercase();
+    is_loopback_name(&host) || allowed_hosts().contains(&host)
+}
+
+pub fn origin_allowed(origin: &str) -> bool {
+    let origin = origin.trim().to_ascii_lowercase();
+    if allowed_origins().contains(&origin) {
+        return true;
+    }
+    let Some((scheme, rest)) = origin.split_once("://") else {
+        return false; // includes the literal "null" origin
+    };
+    matches!(scheme, "http" | "https") && is_loopback_name(strip_port(rest.trim_end_matches('/')))
+}
+
+async fn request_guard(req: Request, next: Next) -> Response {
+    let headers = req.headers();
+    if let Some(host) = headers.get(header::HOST) {
+        let ok = host.to_str().map(host_allowed).unwrap_or(false);
+        if !ok {
+            tracing::warn!(host = ?host, "refused request with a non-loopback Host header");
+            return (StatusCode::FORBIDDEN, "Host not allowed").into_response();
+        }
+    }
+    if let Some(origin) = headers.get(header::ORIGIN) {
+        let ok = origin.to_str().map(origin_allowed).unwrap_or(false);
+        if !ok {
+            tracing::warn!(origin = ?origin, "refused cross-origin request");
+            return (StatusCode::FORBIDDEN, "Origin not allowed").into_response();
+        }
+    }
+    next.run(req).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -40,27 +139,27 @@ async fn command_handler(
     State(state): State<Arc<BridgeState>>,
     Json(request): Json<CommandRequest>,
 ) -> Json<CommandResponse> {
-    // AccountSetCredentials is the one command that needs an `.await`
-    // (a real Postgres write, not just an in-memory mutation) to be
-    // meaningfully "applied" at all - see command.rs's stub arm and
-    // credentials.rs's module doc comment for why this can't go through
-    // validate_and_apply like everything else.
-    let outcome = if let DashboardCommand::AccountSetCredentials {
+    let outcome = if let Err(e) = validate_text("actor", &request.actor, MAX_ACTOR_LEN) {
+        CommandOutcome::rejected(e)
+    } else if let DashboardCommand::AccountSetCredentials {
         account_id,
         api_key,
         api_secret,
         api_passphrase,
     } = &request.command
     {
+        // The one command that needs an `.await` (a real Postgres write) to
+        // be meaningfully applied - see credentials.rs.
         apply_account_set_credentials(&state, *account_id, api_key, api_secret, api_passphrase)
             .await
     } else {
-        validate_and_apply(&request.command, &state, &request.actor)
+        validate_and_apply(&request.command, &state, request.actor.trim())
     };
     let command_version = state.next_command_version();
 
     tracing::info!(
         actor = %request.actor,
+        command = request.command.type_name(),
         command_version,
         accepted = outcome.accepted,
         reason = ?outcome.reason,
@@ -68,9 +167,8 @@ async fn command_handler(
     );
 
     // Spawned, never awaited: a slow or unreachable Postgres can never add
-    // latency to, or fail, the command response below. `redact_for_audit`
-    // (not `.clone()`) so a plaintext credential submitted here never
-    // reaches `dashboard_commands.payload`.
+    // latency to, or fail, the command response. `redact_for_audit` (not
+    // `.clone()`) so a plaintext credential never reaches the audit table.
     spawn_audit_write(
         state.clone(),
         request.command.redact_for_audit(),
@@ -89,11 +187,31 @@ async fn health_handler() -> &'static str {
     "ok"
 }
 
-/// A dashboard client calls this once on connect for its first paint, then
-/// relies on `GET /ws/events` for live deltas - no polling loop against
-/// this route.
+/// A dashboard client calls this once on connect (and again whenever its
+/// event stream reconnects or reports lag), then relies on `/ws/events`.
 async fn state_handler(State(state): State<Arc<BridgeState>>) -> Json<StateSnapshot> {
     Json(build_snapshot(&state))
+}
+
+async fn status_handler(State(state): State<Arc<BridgeState>>) -> Json<SystemStatus> {
+    Json(build_system_status(&state))
+}
+
+async fn books_handler(State(state): State<Arc<BridgeState>>) -> Json<Vec<BookTop>> {
+    Json(build_books(&state).await)
+}
+
+async fn relationships_handler(State(state): State<Arc<BridgeState>>) -> Response {
+    match state.relationships.get() {
+        Some(catalog) => Json(catalog.clone()).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "error": "no relationships loaded - this bridge was started without --relationships-file"
+            })),
+        )
+            .into_response(),
+    }
 }
 
 async fn ws_handler(
@@ -103,23 +221,75 @@ async fn ws_handler(
     ws.on_upgrade(move |socket| relay_events(socket, state))
 }
 
-async fn relay_events(mut socket: WebSocket, state: Arc<BridgeState>) {
+fn system_status_event(state: &BridgeState) -> Event {
+    let status = build_system_status(state);
+    Event::SystemStatus {
+        at: status.server_time,
+        status: serde_json::to_value(&status).unwrap_or(serde_json::Value::Null),
+    }
+}
+
+/// Publishes `Event::SystemStatus` on the bus every `interval` while anyone
+/// is subscribed - the live half of every status indicator, and the
+/// stream's own liveness signal for clients.
+pub fn spawn_status_heartbeat(state: Arc<BridgeState>, interval: Duration) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            if state.bus.subscriber_count() > 0 {
+                state.bus.publish(system_status_event(&state));
+            }
+        }
+    });
+}
+
+async fn relay_events(socket: WebSocket, state: Arc<BridgeState>) {
     let mut rx = state.bus.subscribe();
+    let (mut sink, mut incoming) = socket.split();
+
+    // Current status immediately, so a client never has to wait for the
+    // first heartbeat to know whether anything is running.
+    if let Ok(json) = serde_json::to_string(&system_status_event(&state)) {
+        if sink.send(WsMessage::Text(json)).await.is_err() {
+            return;
+        }
+    }
+
     loop {
-        match rx.recv().await {
-            Ok(event) => {
-                let Ok(json) = serde_json::to_string(&event) else {
-                    continue;
+        tokio::select! {
+            received = rx.recv() => {
+                let text = match received {
+                    Ok(event) => match serde_json::to_string(&event) {
+                        Ok(json) => json,
+                        Err(_) => continue,
+                    },
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        // Tell the client instead of silently dropping: it
+                        // must re-fetch /state, since events it will never
+                        // see may have changed balances or kill switches.
+                        tracing::warn!(skipped, "ws relay client lagged behind the event bus");
+                        serde_json::json!({
+                            "type": "StreamLagged",
+                            "skipped": skipped,
+                            "at": chrono::Utc::now(),
+                        })
+                        .to_string()
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                 };
-                if socket.send(WsMessage::Text(json)).await.is_err() {
+                if sink.send(WsMessage::Text(text)).await.is_err() {
                     return; // client disconnected
                 }
             }
-            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                tracing::warn!(skipped, "ws relay client lagged behind the event bus");
-                continue;
+            msg = incoming.next() => match msg {
+                // Close, error, or end of stream: stop relaying (and
+                // release the bus subscription) right away, rather than on
+                // the next failed send.
+                None | Some(Err(_)) | Some(Ok(WsMessage::Close(_))) => return,
+                Some(Ok(_)) => {} // clients have nothing to say; pings are auto-answered
             }
-            Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
         }
     }
 }
@@ -152,6 +322,43 @@ mod tests {
 
     fn test_state() -> Arc<BridgeState> {
         Arc::new(BridgeState::new(EventBus::default(), ceilings(), false))
+    }
+
+    #[test]
+    fn host_guard_accepts_only_loopback_names() {
+        assert!(host_allowed("127.0.0.1:8100"));
+        assert!(host_allowed("localhost"));
+        assert!(host_allowed("LOCALHOST:8100"));
+        assert!(host_allowed("[::1]:8100"));
+        assert!(!host_allowed("evil.example.com"));
+        assert!(!host_allowed("evil.example.com:8100"));
+        assert!(!host_allowed("192.168.1.10:8100"));
+    }
+
+    #[test]
+    fn origin_guard_accepts_only_loopback_web_origins() {
+        assert!(origin_allowed("http://127.0.0.1:5173"));
+        assert!(origin_allowed("http://localhost:5173"));
+        assert!(origin_allowed("http://[::1]:5173"));
+        assert!(!origin_allowed("https://evil.example.com"));
+        assert!(!origin_allowed("http://127.0.0.1.evil.example.com"));
+        assert!(!origin_allowed("null"));
+        assert!(!origin_allowed("file://"));
+    }
+
+    #[tokio::test]
+    async fn an_empty_actor_is_rejected() {
+        let state = test_state();
+        let resp = command_handler(
+            State(state),
+            Json(CommandRequest {
+                actor: "  ".into(),
+                command: DashboardCommand::Start,
+            }),
+        )
+        .await;
+        assert!(!resp.0.outcome.accepted);
+        assert!(resp.0.outcome.reason.unwrap().contains("actor"));
     }
 
     #[tokio::test]

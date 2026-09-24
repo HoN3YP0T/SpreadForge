@@ -67,6 +67,11 @@ pub struct PriceChangeEvent {
     /// than deleted outright, same pattern as `asset_id`/`tokenId` below.
     #[serde(alias = "priceChanges")]
     pub price_changes: Vec<PriceChangeItem>,
+    /// Exchange-side unix-ms timestamp (a string on the wire), confirmed
+    /// present on real captured messages. Used to discard deltas older
+    /// than a REST snapshot applied in the meantime.
+    #[serde(default)]
+    pub timestamp: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -77,6 +82,17 @@ pub struct PriceChangeItem {
     pub size: String,
     pub side: String,
     pub hash: Option<String>,
+    /// The exchange's own best bid/ask for this asset *after* this change.
+    /// Verified against a live capture (2026-09-24, 552 items across 25
+    /// markets): a locally rebuilt book matched these on every item except
+    /// where a side was empty, which the exchange reports as `"0"` (bid)
+    /// / `"1"` (ask). `FeedEngine` uses them as a free consistency check
+    /// on the local book - a mismatch means a missed/misapplied delta and
+    /// triggers a resync instead of trading on a silently wrong book.
+    #[serde(default, alias = "bestBid")]
+    pub best_bid: Option<String>,
+    #[serde(default, alias = "bestAsk")]
+    pub best_ask: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -97,6 +113,12 @@ pub struct TickSizeChangeEvent {
     pub asset_id: String,
     pub old_tick_size: Option<String>,
     pub new_tick_size: Option<String>,
+}
+
+/// Polymarket sends exchange timestamps as unix-millisecond strings.
+pub fn parse_exchange_ts(ts: Option<&str>) -> Option<i64> {
+    ts.and_then(|t| t.trim().parse::<i64>().ok())
+        .filter(|ms| *ms > 0)
 }
 
 /// REST `GET /book` / `POST /books` response shape.
@@ -227,6 +249,12 @@ mod tests {
                 assert_eq!(
                     p.price_changes[0].asset_id,
                     "63802361760137863513735993346883582181207639895442036953936089060482564982249"
+                );
+                assert_eq!(p.price_changes[0].best_bid.as_deref(), Some("0.999"));
+                assert_eq!(p.price_changes[0].best_ask.as_deref(), Some("1"));
+                assert_eq!(
+                    parse_exchange_ts(p.timestamp.as_deref()),
+                    Some(1789915742005)
                 );
             }
             other => panic!("expected PriceChange, got {other:?}"),

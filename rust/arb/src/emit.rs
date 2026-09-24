@@ -37,11 +37,15 @@ pub fn detect_relationship_opportunity_emit(
             account_id: None,
             probe_size: probe_size.to_string(),
             net_edge: opp.net_edge.to_string(),
+            detail: None,
             at,
         }),
         None => bus.publish(Event::OpportunityRejected {
             relationship_id: relationship.id.clone(),
             reason: "not profitable (or insufficient depth) at current probe size".to_string(),
+            stage: None,
+            account_id: None,
+            net_edge: None,
             at,
         }),
     }
@@ -67,6 +71,7 @@ pub fn recompute_for_token_emit(
             account_id: None::<AccountId>,
             probe_size: probe_size.to_string(),
             net_edge: opp.net_edge.to_string(),
+            detail: None,
             at,
         });
     }

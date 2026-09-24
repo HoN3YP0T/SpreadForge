@@ -87,7 +87,118 @@ pub async fn load_accounts_from_db(
         let _ = registry.add(ctx);
     }
 
+    restore_paper_ledgers(pool, &mut registry, chrono::Utc::now()).await?;
     Ok(registry)
+}
+
+/// Rebuilds every PAPER account's ledger from the trade history
+/// `persist.rs` wrote, instead of silently resetting it to "fresh capital,
+/// no positions, no P&L" on every restart - which also reset the risk
+/// module's daily loss counter, i.e. a restart used to lift a daily-loss
+/// halt. With the same identities the live ledger maintains:
+/// - cash = capital + sum of every fill's signed notional net of fees
+/// - equity = capital + total realized P&L
+/// - position_value = equity - cash
+pub async fn restore_paper_ledgers(
+    pool: &sqlx::PgPool,
+    registry: &mut AccountRegistry,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<(), sqlx::Error> {
+    let flows = sqlx::query(
+        "SELECT t.account_id, \
+                COALESCE(SUM(CASE WHEN f.side = 'BUY' THEN -(f.price * f.size) - f.fee \
+                                  ELSE (f.price * f.size) - f.fee END), 0) AS cash_flow, \
+                COALESCE(SUM(f.fee), 0) AS fees \
+         FROM fills f JOIN trades t ON t.id = f.trade_id \
+         WHERE t.account_id IS NOT NULL AND t.mode = 'PAPER' \
+         GROUP BY t.account_id",
+    )
+    .fetch_all(pool)
+    .await?;
+    let positions = sqlx::query(
+        "SELECT t.account_id, f.token_id, \
+                SUM(CASE WHEN f.side = 'BUY' THEN f.size ELSE -f.size END) AS net \
+         FROM fills f JOIN trades t ON t.id = f.trade_id \
+         WHERE t.account_id IS NOT NULL AND t.mode = 'PAPER' \
+         GROUP BY t.account_id, f.token_id \
+         HAVING SUM(CASE WHEN f.side = 'BUY' THEN f.size ELSE -f.size END) <> 0",
+    )
+    .fetch_all(pool)
+    .await?;
+    let day_start = now
+        .date_naive()
+        .and_hms_opt(0, 0, 0)
+        .expect("midnight exists")
+        .and_utc();
+    let realized = sqlx::query(
+        "SELECT account_id, \
+                COALESCE(SUM(realized_pnl), 0) AS total, \
+                COALESCE(SUM(realized_pnl) FILTER (WHERE closed_at >= $1), 0) AS today \
+         FROM trades \
+         WHERE account_id IS NOT NULL AND mode = 'PAPER' AND realized_pnl IS NOT NULL \
+         GROUP BY account_id",
+    )
+    .bind(day_start)
+    .fetch_all(pool)
+    .await?;
+
+    let mut restored = 0usize;
+    for row in &flows {
+        let id: AccountId = row.try_get("account_id")?;
+        let Some(ctx) = registry.get_mut(&id) else {
+            continue;
+        };
+        if ctx.account.mode != AccountMode::Paper {
+            continue;
+        }
+        let flow: Decimal = row.try_get("cash_flow")?;
+        ctx.balances.cash_balance = ctx.account.capital_allocation + flow;
+        ctx.balances.fees_paid = row.try_get("fees")?;
+        restored += 1;
+    }
+    for row in &positions {
+        let id: AccountId = row.try_get("account_id")?;
+        let Some(ctx) = registry.get_mut(&id) else {
+            continue;
+        };
+        if ctx.account.mode != AccountMode::Paper {
+            continue;
+        }
+        let token: String = row.try_get("token_id")?;
+        let net: Decimal = row.try_get("net")?;
+        ctx.balances
+            .positions
+            .insert(spreadforge_common::TokenId::from(token), net);
+    }
+    for row in &realized {
+        let id: AccountId = row.try_get("account_id")?;
+        let Some(ctx) = registry.get_mut(&id) else {
+            continue;
+        };
+        if ctx.account.mode != AccountMode::Paper {
+            continue;
+        }
+        let total: Decimal = row.try_get("total")?;
+        let today: Decimal = row.try_get("today")?;
+        ctx.balances.realized_pnl_total = total;
+        ctx.balances.realized_pnl_today = today;
+        ctx.balances.pnl_day = Some(now.date_naive());
+        let equity = ctx.account.capital_allocation + total;
+        ctx.balances.position_value = equity - ctx.balances.cash_balance;
+        // Restore the daily-loss counter the risk gate checks: closing an
+        // unknown trade id only adds to daily P&L, touching no exposure.
+        if !today.is_zero() {
+            ctx.risk_state
+                .close_trade(uuid::Uuid::new_v4(), today, now, 0);
+        }
+    }
+    if restored > 0 {
+        tracing::info!(
+            accounts = restored,
+            "restored paper ledgers from trade history"
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -143,6 +254,76 @@ mod tests {
 
         sqlx::query("DELETE FROM accounts WHERE id = $1")
             .bind(id)
+            .execute(&pool)
+            .await
+            .ok();
+    }
+
+    #[tokio::test]
+    async fn reload_rebuilds_a_paper_ledger_from_persisted_fills() {
+        let Some(pool) = test_pool().await else {
+            eprintln!("skipping: no reachable TEST_DATABASE_URL/DATABASE_URL");
+            return;
+        };
+        let id = AccountId::new_v4();
+        let trade_id = uuid::Uuid::new_v4();
+        let version = format!("reload-test-{id}");
+        sqlx::query("INSERT INTO accounts (id, label, mode, enabled, capital_allocation) VALUES ($1, $2, 'PAPER', true, 100)")
+            .bind(id).bind(format!("reload-ledger-{id}")).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO relationships_config_versions (config_version, generated_at, relationship_count, tradable_count) VALUES ($1, now(), 1, 1)")
+            .bind(&version).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO trades (id, relationship_id, config_version, mode, final_state, notional, realized_pnl, opened_at, closed_at, account_id) \
+                     VALUES ($1, 'r', $2, 'PAPER', 'COMPLETE', 9.5, 0.3, now(), now(), $3)")
+            .bind(trade_id).bind(&version).bind(id).execute(&pool).await.unwrap();
+        for (n, (token, price, fee)) in [("yes", "0.45", "0.1"), ("no", "0.5", "0.1")]
+            .iter()
+            .enumerate()
+        {
+            let order_id = format!("paper-{trade_id}-{n}");
+            sqlx::query("INSERT INTO orders (id, trade_id, leg, token_id, side, order_type, requested_price, requested_size, status, submitted_at) \
+                         VALUES ($1, $2, $3, $4, 'BUY', 'FOK', $5::numeric, 10, 'FILLED', now())")
+                .bind(&order_id).bind(trade_id).bind((n + 1) as i16).bind(token).bind(price).execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO fills (id, order_id, trade_id, token_id, side, price, size, fee, filled_at) \
+                         VALUES ($1, $2, $3, $4, 'BUY', $5::numeric, 10, $6::numeric, now())")
+                .bind(format!("{order_id}-0")).bind(&order_id).bind(trade_id).bind(token).bind(price).bind(fee)
+                .execute(&pool).await.unwrap();
+        }
+
+        let registry = load_accounts_from_db(&pool, &default_limits())
+            .await
+            .unwrap();
+        let ctx = registry.get(&id).unwrap();
+        assert_eq!(ctx.balances.cash_balance, Decimal::new(903, 1)); // 100 - 9.5 - 0.2
+        assert_eq!(ctx.balances.equity(), Decimal::new(1003, 1)); // 100 + 0.3
+        assert_eq!(ctx.balances.position_value, Decimal::from(10));
+        assert_eq!(ctx.balances.positions.len(), 2);
+        assert_eq!(
+            ctx.risk_state.daily_net_pnl(chrono::Utc::now()),
+            Decimal::new(3, 1)
+        );
+
+        sqlx::query("DELETE FROM fills WHERE trade_id = $1")
+            .bind(trade_id)
+            .execute(&pool)
+            .await
+            .ok();
+        sqlx::query("DELETE FROM orders WHERE trade_id = $1")
+            .bind(trade_id)
+            .execute(&pool)
+            .await
+            .ok();
+        sqlx::query("DELETE FROM trades WHERE id = $1")
+            .bind(trade_id)
+            .execute(&pool)
+            .await
+            .ok();
+        sqlx::query("DELETE FROM accounts WHERE id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .ok();
+        sqlx::query("DELETE FROM relationships_config_versions WHERE config_version = $1")
+            .bind(&version)
             .execute(&pool)
             .await
             .ok();

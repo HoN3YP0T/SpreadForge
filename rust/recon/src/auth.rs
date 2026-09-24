@@ -45,8 +45,13 @@ pub fn sign_request(
     body: &str,
     timestamp: i64,
 ) -> Result<L2Headers, AuthError> {
-    let secret_bytes = STANDARD
+    // Polymarket issues API secrets as URL-safe base64 (`-`/`_`), and the
+    // official py-clob-client decodes them with `urlsafe_b64decode` - a
+    // standard-alphabet-only decode rejects real secrets outright. Standard
+    // base64 is still accepted for secrets that happen to use neither.
+    let secret_bytes = URL_SAFE
         .decode(&creds.secret)
+        .or_else(|_| STANDARD.decode(&creds.secret))
         .map_err(|e| AuthError::InvalidSecret(e.to_string()))?;
 
     let message = format!("{timestamp}{}{path}{body}", method.to_ascii_uppercase());
@@ -108,6 +113,20 @@ mod tests {
     fn signature_is_valid_url_safe_base64() {
         let h = sign_request(&creds(), "0xaddr", "GET", "/data/orders", "", 1_700_000_000).unwrap();
         assert!(URL_SAFE.decode(&h.poly_signature).is_ok());
+    }
+
+    #[test]
+    fn url_safe_base64_secrets_are_accepted_and_equivalent_to_standard() {
+        // Bytes chosen so the two alphabets differ (0xfb 0xff -> "-_" vs "+/").
+        let raw = [0xfbu8, 0xff, 0xbf, 0x01, 0x02, 0x03];
+        let mut url_safe = creds();
+        url_safe.secret = URL_SAFE.encode(raw);
+        assert!(url_safe.secret.contains('-') || url_safe.secret.contains('_'));
+        let mut standard = creds();
+        standard.secret = STANDARD.encode(raw);
+        let a = sign_request(&url_safe, "0xaddr", "GET", "/p", "", 1).unwrap();
+        let b = sign_request(&standard, "0xaddr", "GET", "/p", "", 1).unwrap();
+        assert_eq!(a.poly_signature, b.poly_signature);
     }
 
     #[test]

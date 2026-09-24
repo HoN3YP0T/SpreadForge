@@ -13,7 +13,7 @@ pub mod account_id;
 pub mod event;
 
 pub use account_id::AccountId;
-pub use event::Event;
+pub use event::{Event, OpportunityDetail, OpportunityLegDetail};
 
 use tokio::sync::broadcast;
 

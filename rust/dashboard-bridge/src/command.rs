@@ -6,14 +6,14 @@
 //! actor, timestamp, and command version (see `server.rs`), so this
 //! function itself stays focused on validation and atomic application.
 
-use crate::state::{BridgeState, StrategyThresholds, TradingStatus};
+use crate::state::{BridgeState, GlobalKillSwitchState, StrategyThresholds, TradingStatus};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use spreadforge_accounts::{
     allocate_to_accounts, Account, AccountAllocationInput, AccountContext, AccountError,
     AccountMode, AllocationMode,
 };
-use spreadforge_events::{AccountId, Event};
+use spreadforge_events::AccountId;
 use spreadforge_risk::{reset_global_emit, trip_emit, KillSwitchTrigger, RiskLimits};
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
@@ -228,9 +228,17 @@ pub fn validate_and_apply(
     state: &BridgeState,
     actor: &str,
 ) -> CommandOutcome {
-    let bus = &state.bus;
     match command {
         DashboardCommand::Start => {
+            if let Some(kill) = state.global_kill.lock().unwrap().as_ref() {
+                return CommandOutcome::rejected(format!(
+                    "global kill switch is tripped ({} by {} at {}) - send GlobalKillSwitchReset \
+                     before starting",
+                    kill.reason,
+                    kill.actor,
+                    kill.tripped_at.to_rfc3339()
+                ));
+            }
             *state.trading_status.lock().unwrap() = TradingStatus::Running;
             state.execute_enabled.store(true, Ordering::SeqCst);
             CommandOutcome::ok()
@@ -251,52 +259,34 @@ pub fn validate_and_apply(
             CommandOutcome::ok()
         }
         // Cancel/EmergencyHedge/EmergencyUnwind target a specific in-flight
-        // trade. A real orchestration loop now exists
-        // (spreadforge_orchestrator::run_embedded, spawned by main.rs when
-        // --relationships-file is given) and does execute against this
-        // bridge's own AccountRegistry - but every trade it runs resolves
-        // synchronously (FOK legs, checked out and back in on the same
-        // opportunity pass), so there is never a resting order or an open
-        // position sitting around across loop iterations for one of these
-        // three commands to target by trade id. Accepted and published as
-        // a signal, not silently faked as "executed" - see
-        // docs/dashboard-extension-plan.md's Known gaps.
-        DashboardCommand::Cancel { trade_id } => {
-            bus.publish(Event::KillSwitchTriggered {
-                account_id: None,
-                token_id: None,
-                trigger: format!("cancel_requested:{trade_id:?}"),
-                scope: "signal".into(),
-                at: now(),
-            });
-            CommandOutcome::ok()
-        }
-        DashboardCommand::EmergencyHedge { trade_id } => {
-            bus.publish(Event::KillSwitchTriggered {
-                account_id: None,
-                token_id: None,
-                trigger: format!("emergency_hedge_requested:{trade_id}"),
-                scope: "signal".into(),
-                at: now(),
-            });
-            CommandOutcome::ok()
-        }
-        DashboardCommand::EmergencyUnwind { trade_id } => {
-            bus.publish(Event::KillSwitchTriggered {
-                account_id: None,
-                token_id: None,
-                trigger: format!("emergency_unwind_requested:{trade_id}"),
-                scope: "signal".into(),
-                at: now(),
-            });
-            CommandOutcome::ok()
-        }
+        // trade, but every trade the embedded orchestrator runs resolves
+        // (filled, rejected, or unwound) synchronously within one pass -
+        // there is never a resting order or open leg to act on. These used
+        // to be *accepted* and republished as a "signal" that nothing
+        // consumed, which told the operator an action happened when none
+        // did. They are now refused with the reason.
+        DashboardCommand::Cancel { trade_id } => CommandOutcome::rejected(no_in_flight_trade(
+            "Cancel",
+            trade_id.map(|t| t.to_string()),
+        )),
+        DashboardCommand::EmergencyHedge { trade_id } => CommandOutcome::rejected(
+            no_in_flight_trade("EmergencyHedge", Some(trade_id.to_string())),
+        ),
+        DashboardCommand::EmergencyUnwind { trade_id } => CommandOutcome::rejected(
+            no_in_flight_trade("EmergencyUnwind", Some(trade_id.to_string())),
+        ),
         DashboardCommand::GlobalKillSwitch { reason } => {
-            trip_every_account(state, reason, actor);
+            if let Err(e) = validate_text("reason", reason, MAX_REASON_LEN) {
+                return CommandOutcome::rejected(e);
+            }
+            trip_every_account(state, reason.trim(), actor);
             CommandOutcome::ok()
         }
         DashboardCommand::GlobalKillSwitchReset { reason } => {
-            reset_every_account(state, reason, actor);
+            if let Err(e) = validate_text("reason", reason, MAX_REASON_LEN) {
+                return CommandOutcome::rejected(e);
+            }
+            reset_every_account(state, reason.trim(), actor);
             CommandOutcome::ok()
         }
 
@@ -353,15 +343,80 @@ fn now() -> chrono::DateTime<chrono::Utc> {
     spreadforge_common::FeedTimestamp::now().inner()
 }
 
+pub const MAX_LABEL_LEN: usize = 64;
+pub const MAX_REASON_LEN: usize = 500;
+/// `accounts.capital_allocation` is NUMERIC(20,6), so at most 14 integer
+/// digits fit; 1e13 keeps a clear margin.
+fn max_capital() -> Decimal {
+    Decimal::from(10_000_000_000_000i64)
+}
+
+fn no_in_flight_trade(command: &str, trade_id: Option<String>) -> String {
+    format!(
+        "{command} has nothing to act on{}: every PAPER trade resolves (filled, rejected, or \
+         unwound) synchronously, so no order or open leg is ever left in flight. Use Pause or \
+         the kill switch to stop new trades.",
+        trade_id
+            .map(|t| format!(" (trade {t})"))
+            .unwrap_or_default()
+    )
+}
+
+/// Non-empty (after trimming) and at most `max` characters.
+pub fn validate_text(field: &str, value: &str, max: usize) -> Result<(), String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{field} must not be empty"));
+    }
+    if trimmed.chars().count() > max {
+        return Err(format!("{field} must be at most {max} characters"));
+    }
+    Ok(())
+}
+
+fn validate_capital(field: &str, value: Decimal) -> Result<(), String> {
+    if value < Decimal::ZERO {
+        return Err(format!("{field} must be >= 0"));
+    }
+    if value > max_capital() {
+        return Err(format!(
+            "{field} {value} exceeds the maximum of {}",
+            max_capital()
+        ));
+    }
+    if value.scale() > 6 && value.round_dp(6) != value {
+        return Err(format!("{field} {value} has more than 6 decimal places"));
+    }
+    Ok(())
+}
+
 fn create_account(
     state: &BridgeState,
     label: &str,
     mode: AccountMode,
     capital_allocation: Decimal,
-    _actor: &str,
+    actor: &str,
 ) -> CommandOutcome {
-    if capital_allocation < Decimal::ZERO {
-        return CommandOutcome::rejected("capital_allocation must be >= 0");
+    if let Err(e) = validate_text("label", label, MAX_LABEL_LEN) {
+        return CommandOutcome::rejected(e);
+    }
+    if let Err(e) = validate_capital("capital_allocation", capital_allocation) {
+        return CommandOutcome::rejected(e);
+    }
+    // Same gate as AccountSetMode: creating an account directly in LIVE mode
+    // used to bypass it entirely.
+    if mode == AccountMode::Live && !state.live_mode_unlocked {
+        return CommandOutcome::rejected(
+            "LIVE mode is locked: this bridge was not started with --confirm-live and a signed risk-limits file",
+        );
+    }
+    let label = label.trim();
+    let mut registry = state.registry.lock().unwrap();
+    if registry
+        .all()
+        .any(|c| c.account.label.eq_ignore_ascii_case(label))
+    {
+        return CommandOutcome::rejected(format!("an account labelled {label:?} already exists"));
     }
     let new_id = AccountId::new_v4();
     let account = Account {
@@ -372,8 +427,23 @@ fn create_account(
         capital_allocation,
         created_at: now(),
     };
-    let ctx = AccountContext::new(account, state.ceilings.account_limits.clone(), now());
-    let mut registry = state.registry.lock().unwrap();
+    let mut ctx = AccountContext::new(account, state.ceilings.account_limits.clone(), now());
+    // An account created while the global kill switch is latched starts
+    // tripped too - otherwise a fresh account would be a way around a halt.
+    if let Some(kill) = state.global_kill.lock().unwrap().as_ref() {
+        trip_emit(
+            &mut ctx.kill_switch,
+            KillSwitchTrigger::ApiFailure {
+                context: format!(
+                    "{OPERATOR_ATTRIBUTION_TRIGGER_CONTEXT} by {}: {} (global kill switch active when {actor} created this account)",
+                    kill.actor, kill.reason
+                ),
+            },
+            spreadforge_common::FeedTimestamp::now(),
+            Some(new_id),
+            &state.bus,
+        );
+    }
     match registry.add(ctx) {
         Ok(()) => CommandOutcome::ok_with_account(new_id),
         Err(AccountError::AlreadyExists(id)) => {
@@ -408,7 +478,15 @@ fn set_mode(state: &BridgeState, account_id: AccountId, mode: AccountMode) -> Co
     let mut registry = state.registry.lock().unwrap();
     match registry.get_mut(&account_id) {
         Some(ctx) => {
+            let untouched_ledger = ctx.balances.positions.is_empty()
+                && ctx.balances.cash_balance.is_zero()
+                && ctx.balances.realized_pnl_total.is_zero();
             ctx.account.mode = mode;
+            // A LIVE account never had a paper ledger; give it the same
+            // funded starting point a new PAPER account gets.
+            if mode == AccountMode::Paper && untouched_ledger {
+                ctx.balances.cash_balance = ctx.account.capital_allocation;
+            }
             CommandOutcome::ok()
         }
         None => CommandOutcome::rejected(format!("account {account_id} not found")),
@@ -426,6 +504,31 @@ fn set_limits(
     requested: &RiskLimits,
 ) -> CommandOutcome {
     let ceiling = &state.ceilings.account_limits;
+    // Lower bounds first: a negative limit would silently invert its
+    // meaning (e.g. a negative daily_loss_limit halts trading immediately,
+    // a negative exposure cap rejects everything with a confusing reason).
+    for (field, value) in [
+        ("max_per_market_exposure", requested.max_per_market_exposure),
+        ("max_per_event_exposure", requested.max_per_event_exposure),
+        ("max_unhedged_notional", requested.max_unhedged_notional),
+        ("daily_loss_limit", requested.daily_loss_limit),
+    ] {
+        if value < Decimal::ZERO {
+            return CommandOutcome::rejected(format!("{field} {value} must be >= 0"));
+        }
+    }
+    if requested.max_unhedged_seconds < 0 {
+        return CommandOutcome::rejected(format!(
+            "max_unhedged_seconds {} must be >= 0",
+            requested.max_unhedged_seconds
+        ));
+    }
+    if requested.max_unhedged_seconds > ceiling.max_unhedged_seconds {
+        return CommandOutcome::rejected(format!(
+            "max_unhedged_seconds {} exceeds platform ceiling {}",
+            requested.max_unhedged_seconds, ceiling.max_unhedged_seconds
+        ));
+    }
     if requested.max_order_size > ceiling.max_order_size {
         return CommandOutcome::rejected(format!(
             "max_order_size {} exceeds platform ceiling {}",
@@ -485,6 +588,16 @@ fn reset_one_account(
     reason: &str,
     actor: &str,
 ) -> CommandOutcome {
+    if let Err(e) = validate_text("reason", reason, MAX_REASON_LEN) {
+        return CommandOutcome::rejected(e);
+    }
+    if state.global_kill_active() {
+        return CommandOutcome::rejected(
+            "the global kill switch is tripped - reset it with GlobalKillSwitchReset \
+             (resetting one account would not re-enable trading)",
+        );
+    }
+    let reason = reason.trim();
     let mut registry = state.registry.lock().unwrap();
     match registry.get_mut(&account_id) {
         Some(ctx) => {
@@ -513,6 +626,11 @@ fn reset_one_account(
 fn trip_every_account(state: &BridgeState, reason: &str, actor: &str) {
     *state.trading_status.lock().unwrap() = TradingStatus::Paused;
     state.execute_enabled.store(false, Ordering::SeqCst);
+    *state.global_kill.lock().unwrap() = Some(GlobalKillSwitchState {
+        reason: reason.to_string(),
+        actor: actor.to_string(),
+        tripped_at: now(),
+    });
     let mut registry = state.registry.lock().unwrap();
     // AccountRegistry doesn't expose values_mut() directly (its public API
     // is deliberately narrow - get/get_mut/add/remove/all), so a global
@@ -535,6 +653,7 @@ fn trip_every_account(state: &BridgeState, reason: &str, actor: &str) {
 }
 
 fn reset_every_account(state: &BridgeState, reason: &str, actor: &str) {
+    *state.global_kill.lock().unwrap() = None;
     let mut registry = state.registry.lock().unwrap();
     let ids: Vec<AccountId> = registry.all().map(|c| c.account.id).collect();
     for id in ids {
@@ -549,30 +668,79 @@ fn apply_allocation(
     total_capital: Decimal,
     mode: AllocationMode,
 ) -> CommandOutcome {
-    let registry = state.registry.lock().unwrap();
+    if let Err(e) = validate_capital("total_capital", total_capital) {
+        return CommandOutcome::rejected(e);
+    }
+    if let AllocationMode::Manual(explicit) = &mode {
+        for (id, amount) in explicit {
+            if let Err(e) = validate_capital(&format!("allocation for {id}"), *amount) {
+                return CommandOutcome::rejected(e);
+            }
+        }
+    }
+    // One lock for compute + validate + apply, so the allocation is computed
+    // from exactly the state it's applied to.
+    let mut registry = state.registry.lock().unwrap();
     let inputs: Vec<AccountAllocationInput> = registry
         .all()
         .map(|ctx| AccountAllocationInput {
             account_id: ctx.account.id,
             enabled: ctx.account.enabled,
-            current_balance: ctx.balances.cash_balance,
+            // Capital currently committed to positions (paper ledger), the
+            // quantity the allocator's headroom weighting is about.
+            current_balance: (ctx.account.capital_allocation - ctx.balances.cash_balance)
+                .max(Decimal::ZERO),
             risk_limits: ctx.risk_limits.clone(),
         })
         .collect();
-    drop(registry);
 
-    match allocate_to_accounts(total_capital, &inputs, &mode) {
-        Ok(allocations) => {
-            let mut registry = state.registry.lock().unwrap();
-            for (account_id, amount) in &allocations {
-                if let Some(ctx) = registry.get_mut(account_id) {
-                    ctx.account.capital_allocation = *amount;
-                }
-            }
-            CommandOutcome::ok()
-        }
-        Err(e) => CommandOutcome::rejected(e.to_string()),
+    let allocations = match allocate_to_accounts(total_capital, &inputs, &mode) {
+        Ok(a) => a,
+        Err(e) => return CommandOutcome::rejected(e.to_string()),
+    };
+    if allocations.is_empty() {
+        return CommandOutcome::rejected(
+            "no account is eligible for allocation (automatic mode needs at least one enabled \
+             account with risk headroom)",
+        );
     }
+    // Round down to the 6 decimal places the database stores, so the sum
+    // can never exceed total_capital through rounding.
+    let rounded: HashMap<AccountId, Decimal> = allocations
+        .into_iter()
+        .map(|(id, amount)| {
+            (
+                id,
+                amount.round_dp_with_strategy(6, rust_decimal::RoundingStrategy::ToZero),
+            )
+        })
+        .collect();
+
+    // Validate every account first; apply only if all succeed (atomic).
+    for (id, amount) in &rounded {
+        let Some(ctx) = registry.get(id) else {
+            return CommandOutcome::rejected(format!("account {id} not found"));
+        };
+        if ctx.account.mode == AccountMode::Paper {
+            let new_cash = ctx.balances.cash_balance + (*amount - ctx.account.capital_allocation);
+            if new_cash < Decimal::ZERO {
+                return CommandOutcome::rejected(format!(
+                    "allocation {amount} for account {} ({}) is below the capital already \
+                     committed to its positions ({})",
+                    ctx.account.label,
+                    id,
+                    ctx.account.capital_allocation - ctx.balances.cash_balance
+                ));
+            }
+        }
+    }
+    for (id, amount) in &rounded {
+        if let Some(ctx) = registry.get_mut(id) {
+            ctx.set_capital_allocation(*amount)
+                .expect("validated above under the same lock");
+        }
+    }
+    CommandOutcome::ok()
 }
 
 fn set_strategy_thresholds(state: &BridgeState, requested: &StrategyThresholds) -> CommandOutcome {
@@ -588,6 +756,9 @@ fn set_strategy_thresholds(state: &BridgeState, requested: &StrategyThresholds) 
             requested.max_participation_pct, state.ceilings.max_participation_pct
         ));
     }
+    if requested.max_participation_pct <= Decimal::ZERO {
+        return CommandOutcome::rejected("max_participation_pct must be > 0");
+    }
     if requested.min_net_edge < Decimal::ZERO
         || requested.min_ev < Decimal::ZERO
         || requested.min_fill_probability < Decimal::ZERO
@@ -597,7 +768,26 @@ fn set_strategy_thresholds(state: &BridgeState, requested: &StrategyThresholds) 
             "min_net_edge/min_ev must be >= 0 and min_fill_probability must be in [0, 1]",
         );
     }
+    if requested.max_book_age_ms < 100 || requested.max_book_age_ms > 600_000 {
+        return CommandOutcome::rejected("max_book_age_ms must be between 100 and 600000");
+    }
+    if requested.max_unhedged_time_s < 0 {
+        return CommandOutcome::rejected("max_unhedged_time_s must be >= 0");
+    }
+    if requested.max_order_size <= Decimal::ZERO {
+        return CommandOutcome::rejected("max_order_size must be > 0");
+    }
+    let platform_max = state.ceilings.account_limits.max_order_size.raw();
+    if requested.max_order_size > platform_max {
+        return CommandOutcome::rejected(format!(
+            "max_order_size {} exceeds platform ceiling {platform_max}",
+            requested.max_order_size
+        ));
+    }
     *state.strategy_thresholds.lock().unwrap() = requested.clone();
+    // Written through to what the running loop reads - takes effect on its
+    // next evaluation.
+    *state.strategy.write().unwrap() = requested.to_settings();
     CommandOutcome::ok()
 }
 
@@ -1101,5 +1291,375 @@ mod tests {
             "test",
         );
         assert!(!outcome.accepted);
+    }
+
+    #[test]
+    fn cancel_hedge_and_unwind_are_refused_with_the_reason_not_faked_as_done() {
+        let s = state();
+        for command in [
+            DashboardCommand::Cancel { trade_id: None },
+            DashboardCommand::EmergencyHedge {
+                trade_id: uuid::Uuid::new_v4(),
+            },
+            DashboardCommand::EmergencyUnwind {
+                trade_id: uuid::Uuid::new_v4(),
+            },
+        ] {
+            let outcome = validate_and_apply(&command, &s, "ops");
+            assert!(!outcome.accepted, "{command:?} must not report success");
+            assert!(outcome.reason.unwrap().contains("synchronously"));
+        }
+    }
+
+    #[test]
+    fn the_global_kill_switch_latches_until_explicitly_reset() {
+        let s = state();
+        let a = create(&s, "A");
+        validate_and_apply(
+            &DashboardCommand::GlobalKillSwitch {
+                reason: "halt".into(),
+            },
+            &s,
+            "ops",
+        );
+        assert!(s.global_kill_active());
+
+        // Start is refused while latched.
+        let start = validate_and_apply(&DashboardCommand::Start, &s, "ops");
+        assert!(!start.accepted);
+        assert!(!s.execute_enabled.load(Ordering::SeqCst));
+
+        // A fresh account can't be used to route around the halt.
+        let b = create(&s, "B");
+        assert!(s
+            .registry
+            .lock()
+            .unwrap()
+            .get(&b)
+            .unwrap()
+            .kill_switch
+            .is_globally_tripped());
+
+        // Resetting a single account doesn't clear a global halt.
+        let one = validate_and_apply(
+            &DashboardCommand::AccountKillSwitchReset {
+                account_id: a,
+                reason: "x".into(),
+            },
+            &s,
+            "ops",
+        );
+        assert!(!one.accepted);
+
+        validate_and_apply(
+            &DashboardCommand::GlobalKillSwitchReset {
+                reason: "ok".into(),
+            },
+            &s,
+            "ops",
+        );
+        assert!(!s.global_kill_active());
+        assert!(validate_and_apply(&DashboardCommand::Start, &s, "ops").accepted);
+        let reg = s.registry.lock().unwrap();
+        assert!(!reg.get(&a).unwrap().kill_switch.is_globally_tripped());
+        assert!(!reg.get(&b).unwrap().kill_switch.is_globally_tripped());
+    }
+
+    #[test]
+    fn kill_switch_commands_require_a_reason() {
+        let s = state();
+        let outcome = validate_and_apply(
+            &DashboardCommand::GlobalKillSwitch {
+                reason: "  ".into(),
+            },
+            &s,
+            "ops",
+        );
+        assert!(!outcome.accepted);
+        assert!(!s.global_kill_active());
+    }
+
+    #[test]
+    fn creating_a_live_account_is_gated_exactly_like_switching_to_live() {
+        let locked = state();
+        let outcome = validate_and_apply(
+            &DashboardCommand::AccountCreate {
+                label: "L".into(),
+                mode: AccountMode::Live,
+                capital_allocation: dec!(1),
+            },
+            &locked,
+            "ops",
+        );
+        assert!(!outcome.accepted);
+        assert!(locked.registry.lock().unwrap().is_empty());
+
+        let unlocked = state_with_live_unlocked();
+        assert!(
+            validate_and_apply(
+                &DashboardCommand::AccountCreate {
+                    label: "L".into(),
+                    mode: AccountMode::Live,
+                    capital_allocation: dec!(1),
+                },
+                &unlocked,
+                "ops",
+            )
+            .accepted
+        );
+    }
+
+    #[test]
+    fn account_labels_are_validated_and_unique() {
+        let s = state();
+        create(&s, "desk-1");
+        for label in ["", "   ", &"x".repeat(MAX_LABEL_LEN + 1), "DESK-1"] {
+            let outcome = validate_and_apply(
+                &DashboardCommand::AccountCreate {
+                    label: label.to_string(),
+                    mode: AccountMode::Paper,
+                    capital_allocation: dec!(1),
+                },
+                &s,
+                "ops",
+            );
+            assert!(!outcome.accepted, "label {label:?} should be rejected");
+        }
+    }
+
+    #[test]
+    fn a_new_paper_account_is_funded_with_its_capital() {
+        let s = state();
+        let id = create(&s, "A");
+        assert_eq!(
+            s.registry
+                .lock()
+                .unwrap()
+                .get(&id)
+                .unwrap()
+                .balances
+                .cash_balance,
+            dec!(1000)
+        );
+    }
+
+    #[test]
+    fn negative_or_over_ceiling_limits_are_rejected_field_by_field() {
+        let s = state();
+        let id = create(&s, "A");
+        let base = ceilings().account_limits;
+        let cases: Vec<(&str, RiskLimits)> = vec![
+            (
+                "daily_loss_limit",
+                RiskLimits {
+                    daily_loss_limit: dec!(-1),
+                    ..base.clone()
+                },
+            ),
+            (
+                "max_per_market_exposure",
+                RiskLimits {
+                    max_per_market_exposure: dec!(-5),
+                    ..base.clone()
+                },
+            ),
+            (
+                "max_unhedged_seconds",
+                RiskLimits {
+                    max_unhedged_seconds: -1,
+                    ..base.clone()
+                },
+            ),
+            (
+                "max_unhedged_seconds",
+                RiskLimits {
+                    max_unhedged_seconds: 99_999,
+                    ..base.clone()
+                },
+            ),
+        ];
+        for (field, limits) in cases {
+            let outcome = validate_and_apply(
+                &DashboardCommand::AccountSetLimits {
+                    account_id: id,
+                    limits,
+                },
+                &s,
+                "ops",
+            );
+            assert!(!outcome.accepted);
+            assert!(outcome.reason.unwrap().contains(field));
+        }
+    }
+
+    #[test]
+    fn a_negative_max_order_size_cannot_even_be_deserialized() {
+        let json = r#"{"type":"AccountSetLimits","account_id":"00000000-0000-0000-0000-000000000001",
+            "limits":{"max_order_size":"-1","max_per_market_exposure":"1","max_per_event_exposure":"1",
+            "max_unhedged_notional":"1","max_unhedged_seconds":1,"max_concurrent_arb_trades":1,
+            "max_open_orders":1,"daily_loss_limit":"1"}}"#;
+        assert!(serde_json::from_str::<DashboardCommand>(json).is_err());
+    }
+
+    #[test]
+    fn reallocation_moves_paper_cash_and_is_atomic() {
+        let s = state();
+        let a = create(&s, "A");
+        let b = create(&s, "B");
+        // A commits 900 of its 1000 to positions.
+        s.registry
+            .lock()
+            .unwrap()
+            .get_mut(&a)
+            .unwrap()
+            .balances
+            .cash_balance = dec!(100);
+
+        // Giving A only 500 would need 500 back out of 100 cash - refused,
+        // and B (listed in the same command) is untouched too.
+        let mut allocations = HashMap::new();
+        allocations.insert(a, dec!(500));
+        allocations.insert(b, dec!(2000));
+        let outcome = validate_and_apply(
+            &DashboardCommand::AllocateCapitalManual {
+                total_capital: dec!(5000),
+                allocations,
+            },
+            &s,
+            "ops",
+        );
+        assert!(!outcome.accepted);
+        assert_eq!(
+            s.registry
+                .lock()
+                .unwrap()
+                .get(&b)
+                .unwrap()
+                .account
+                .capital_allocation,
+            dec!(1000)
+        );
+
+        let mut allocations = HashMap::new();
+        allocations.insert(a, dec!(1500));
+        allocations.insert(b, dec!(2000));
+        assert!(
+            validate_and_apply(
+                &DashboardCommand::AllocateCapitalManual {
+                    total_capital: dec!(5000),
+                    allocations
+                },
+                &s,
+                "ops",
+            )
+            .accepted
+        );
+        let reg = s.registry.lock().unwrap();
+        assert_eq!(reg.get(&a).unwrap().balances.cash_balance, dec!(600));
+        assert_eq!(reg.get(&b).unwrap().balances.cash_balance, dec!(2000));
+    }
+
+    #[test]
+    fn automatic_allocation_rounds_down_and_never_exceeds_the_total() {
+        let s = state();
+        create(&s, "A");
+        create(&s, "B");
+        create(&s, "C");
+        assert!(
+            validate_and_apply(
+                &DashboardCommand::AllocateCapitalAutomatic {
+                    total_capital: dec!(100)
+                },
+                &s,
+                "ops",
+            )
+            .accepted
+        );
+        let reg = s.registry.lock().unwrap();
+        let total: Decimal = reg.all().map(|c| c.account.capital_allocation).sum();
+        assert!(total <= dec!(100));
+        assert!(reg.all().all(|c| c.account.capital_allocation.scale() <= 6));
+    }
+
+    #[test]
+    fn negative_total_capital_is_rejected() {
+        let s = state();
+        create(&s, "A");
+        let outcome = validate_and_apply(
+            &DashboardCommand::AllocateCapitalAutomatic {
+                total_capital: dec!(-1),
+            },
+            &s,
+            "ops",
+        );
+        assert!(!outcome.accepted);
+    }
+
+    #[test]
+    fn accepted_thresholds_are_written_through_to_the_running_loop() {
+        let s = state();
+        let thresholds = StrategyThresholds {
+            min_net_edge: dec!(0.42),
+            max_slippage_bps: 30,
+            max_book_age_ms: 2500,
+            max_order_size: dec!(25),
+            max_participation_pct: dec!(20),
+            ..StrategyThresholds::default()
+        };
+        assert!(
+            validate_and_apply(
+                &DashboardCommand::StrategySetThresholds(thresholds),
+                &s,
+                "ops"
+            )
+            .accepted
+        );
+        let live = s.strategy.read().unwrap().clone();
+        assert_eq!(live.min_net_edge, dec!(0.42));
+        assert_eq!(live.slippage_bps, 30);
+        assert_eq!(live.max_book_age_ms, 2500);
+        assert_eq!(live.max_order_size, dec!(25));
+        assert_eq!(live.max_participation_pct, dec!(20));
+    }
+
+    #[test]
+    fn nonsensical_thresholds_are_rejected() {
+        let s = state();
+        for bad in [
+            StrategyThresholds {
+                max_book_age_ms: 0,
+                ..StrategyThresholds::default()
+            },
+            StrategyThresholds {
+                max_order_size: Decimal::ZERO,
+                ..StrategyThresholds::default()
+            },
+            StrategyThresholds {
+                max_order_size: dec!(1000000),
+                ..StrategyThresholds::default()
+            },
+            StrategyThresholds {
+                max_participation_pct: Decimal::ZERO,
+                ..StrategyThresholds::default()
+            },
+            StrategyThresholds {
+                max_unhedged_time_s: -1,
+                ..StrategyThresholds::default()
+            },
+        ] {
+            assert!(
+                !validate_and_apply(
+                    &DashboardCommand::StrategySetThresholds(bad.clone()),
+                    &s,
+                    "ops"
+                )
+                .accepted,
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            *s.strategy.read().unwrap(),
+            spreadforge_orchestrator::StrategySettings::default()
+        );
     }
 }

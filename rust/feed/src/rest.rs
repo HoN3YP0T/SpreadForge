@@ -8,8 +8,16 @@
 use crate::wire::OrderBookSummary;
 use serde::Serialize;
 use spreadforge_common::{Result, SpreadForgeError, TokenId};
+use std::time::Duration;
 
 pub const DEFAULT_CLOB_REST_URL: &str = "https://clob.polymarket.com";
+
+/// Every snapshot request is bounded: resync runs on the feed's own task
+/// (after a disconnect, before reconnecting), so an unbounded request that
+/// never answers would stall the whole feed - no reconnect, no data - with
+/// nothing but silence to show for it.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Serialize)]
 struct BooksRequestItem {
@@ -28,9 +36,19 @@ pub struct RestSnapshotClient {
 
 impl RestSnapshotClient {
     pub fn new(base_url: impl Into<String>) -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(REQUEST_TIMEOUT)
+            .connect_timeout(CONNECT_TIMEOUT)
+            .build()
+            .unwrap_or_else(|e| {
+                // Only fails if the TLS backend can't initialize - fall back
+                // rather than panic, but say so loudly.
+                tracing::error!(error = %e, "failed to build REST client with timeouts; using defaults");
+                reqwest::Client::new()
+            });
         Self {
-            http: reqwest::Client::new(),
-            base_url: base_url.into(),
+            http,
+            base_url: base_url.into().trim_end_matches('/').to_string(),
         }
     }
 
