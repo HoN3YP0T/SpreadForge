@@ -101,6 +101,46 @@ fee_rate_bps, bucket_index, transaction_hash, maker_orders[], match_time,
 last_update`. Both require the L2 auth headers. Implemented in
 `rust/recon/src/wire.rs` and `rust/recon/src/client.rs`.
 
+## Verified live during the 2026-09-24/25 audit
+
+Each of these was checked against production and is relied on in code:
+
+- **Market WS URL** - the channel lives at `/ws/market`; the bare `/ws`
+  root returns HTTP 404. (`.env.example` used to document `/ws`; the Rust
+  side now also appends `/market` to a bare `/ws` URL.)
+- **`price_change` carries `best_bid`/`best_ask` after each item.** A book
+  rebuilt locally from a snapshot plus deltas matched them on 550/552
+  items across 25 busy markets; the two "mismatches" were empty sides,
+  which the exchange reports as `"0"` (bid) / `"1"` (ask). `FeedEngine`
+  uses this as a per-update consistency check and resyncs on mismatch.
+  Every `price_change` observed carried items for *both* assets of the
+  market, and a top-level `timestamp` (unix ms, string).
+- **Gamma pagination** - `/markets` silently caps `limit` at 100 rows and
+  rejects `offset` beyond ~2000 with `422 "offset too large, use
+  /markets/keyset for deeper pagination"`. `/markets/keyset` takes the same
+  filters plus `after_cursor` and returns `{"markets": [...],
+  "next_cursor": ...}`; walking it produced no duplicates.
+- **Market count** - well over 100,000 markets are open (`active=true,
+  closed=false`); `liquidity_num_min`, `volume_num_min` and
+  `end_date_min` filters are honored, e.g. ~10,400 markets have
+  `liquidityNum >= 10000`.
+- **Fees** - every market carries `feesEnabled` and, when enabled, a
+  `feeSchedule` like `{"exponent": 1, "rate": 0.04, "takerOnly": true,
+  "rebateRate": 0.25}` (rates seen: 0.03-0.07; `feeType` e.g.
+  `politics_fees`). The docs formula `fee = shares * rate * p * (1 - p)`,
+  rounded to 5 dp, matches `rust/arb/src/fees.rs`. Discovery records each
+  market's rate on its legs; an unknown rate is priced at 7% (the highest
+  documented category rate), never at a lower guess.
+- **negRisk events are frequently not exhaustive as listed.** E.g.
+  "Democratic Presidential Nominee 2028" (`negRiskAugmented: true`) had
+  128 markets: 53 active, 74 inactive placeholders, and an inactive
+  "Other" (`negRiskOther: true`). Buying YES on the active ones is not a
+  guaranteed $1. `/events/{id}` returns the full market list, including
+  inactive and closed markets; resolved-NO closed markets show
+  `outcomePrices ["0","1"]`.
+- **`acceptingOrders`** is present on every market; discovery skips markets
+  that aren't accepting orders.
+
 ## Explicitly NOT verified / needs re-check before use
 
 - **No monotonic sequence number in the WS feed.** Docs only surface a
@@ -115,7 +155,9 @@ last_update`. Both require the L2 auth headers. Implemented in
   local book matches server state after applying deltas, falling back to a
   full REST resnapshot on mismatch. This is a deliberate deviation from the
   original assumption and is called out again in Phase 3's report.
-- **Fee formula.** One doc page states `fee = shares * feeRate * price *
+- **Fee formula** (now largely resolved - see "Verified live" above; the
+  per-market rate is read from Gamma, and the formula was confirmed on the
+  current docs page). Original note: one doc page states `fee = shares * feeRate * price *
   (1-price)`, maker-side always zero, category-based `feeRate` (0-0.07).
   A separate official SDK source (`py-clob-client`'s `OrderArgs`) describes a
   `fee_rate_bps` field as "charged to the order maker, charged on proceeds,"
@@ -136,7 +178,8 @@ last_update`. Both require the L2 auth headers. Implemented in
   at Phase 5/10 implementation time, not from this note.
 - **L2 HMAC signature construction in `rust/recon/src/client.rs` is
   self-consistent but NOT verified against a real Polymarket server
-  response** - no official test vector was found in the pages reached, and
+  response** (the secret is now decoded as URL-safe base64, as the official
+  `py-clob-client` does, with standard base64 as a fallback) - no official test vector was found in the pages reached, and
   no live authenticated call was made (this project never places live
   orders or calls authenticated endpoints against production). Before this
   client is used against real credentials, confirm the exact request-path

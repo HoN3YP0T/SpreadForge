@@ -273,9 +273,10 @@ New commands instead):
 
 | Flag | What it does |
 |---|---|
-| `--probe-size` | Size to check/trade each relationship at (default `10`) |
-| `--min-net-edge` | Minimum edge (USDC) before acting (default `0.01`) |
-| `--fee-rate-bps` | Flat fee assumption, provisional (default `200`) |
+| `--probe-size` | Size to check/trade each relationship at (default `10`; must be > 0; capped live by the `max_order_size` threshold) |
+| `--min-net-edge` | Initial minimum edge (USDC) before acting (default `0.01`). In `dashboard-bridge` this seeds the dashboard's `min_net_edge` threshold, which can then be changed live |
+| `--fee-rate-bps` | Taker fee rate assumed **only** for markets whose own rate isn't in the relationships file (discovery records each market's real rate from Gamma's `feeSchedule`). Default `700` - the highest documented category rate - so an unknown fee never inflates an edge |
+| `--paper-capital` | `bin/hotpath` only: simulated starting cash for its one PAPER account (default `10000`); trades needing more cash are refused |
 | `--risk-limits-file` | Same signed file Section 4 above produces - only `.limits` is used outside LIVE mode, and only by `bin/hotpath`; `dashboard-bridge`'s embedded loop always uses whichever account it's trading own risk limits instead |
 | `--ws-url` / `--rest-url` | Override the Polymarket endpoints (also settable via the now-actually-used `POLYMARKET_CLOB_WS_URL`/`POLYMARKET_CLOB_API_URL` env vars) |
 
@@ -300,11 +301,29 @@ curl -s localhost:8100/health                      # "ok"
 curl -s localhost:8100/state                        # a JSON snapshot
 
 # Python API (after starting uvicorn)
-curl -s localhost:8000/health                        # {"api":true,"bridge":true}
+curl -s localhost:8100/status                       # live system status (feed, loop, persistence)
+curl -s localhost:8000/health                        # {"api":true,"bridge":true,"database":true}
 
 # Frontend (after `npm run dev`)
 # open http://127.0.0.1:5173 - the status bar's dot should be green ("live")
+# and the System strip under it shows where every number comes from:
+# market-data feed health, trading-loop state, whether history is saved.
 ```
+
+**Strategy thresholds are live.** The dashboard's Strategy Thresholds form
+writes straight through to the running loop (`min_net_edge`,
+`max_slippage_bps`, `max_book_age_ms`, `max_order_size`,
+`max_participation_pct` take effect on the next evaluation). `min_ev`,
+`min_fill_probability` and `max_unhedged_time_s` are stored but not
+enforced (no model exists for them); the form labels them "not enforced".
+
+**Network guards.** Both services refuse requests whose `Host` header
+isn't a loopback name (DNS-rebinding protection) and WebSocket
+connections from non-loopback browser origins. If you reach the dashboard
+through a named tunnel host, allow it explicitly:
+`DASHBOARD_API_ALLOWED_HOSTS` / `DASHBOARD_API_ALLOWED_ORIGINS`
+(dashboard-api) and `DASHBOARD_ALLOWED_HOSTS` / `DASHBOARD_ALLOWED_ORIGINS`
+(dashboard-bridge), each comma-separated.
 
 If `dashboard-api`'s health check shows `"bridge":false`, it started
 before the Rust bridge, or `DASHBOARD_BRIDGE_URL` doesn't match where the

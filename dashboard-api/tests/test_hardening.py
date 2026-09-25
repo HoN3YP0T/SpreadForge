@@ -56,8 +56,11 @@ def test_a_cross_origin_websocket_is_refused():
                 ws.receive_text()
 
 
-def test_the_client_is_told_when_the_bridge_stream_is_unavailable():
-    # No bridge is running in tests: the relay must say so, not just drop.
+def test_the_client_is_told_when_the_bridge_stream_is_unavailable(monkeypatch):
+    # Point the relay at a port nothing listens on (port 1 is privileged and
+    # unused), so a locally running bridge can't make this pass by accident.
+    # The relay must tell the client the bridge is unreachable, not just drop.
+    monkeypatch.setenv("DASHBOARD_BRIDGE_WS_URL", "ws://127.0.0.1:1/ws/events")
     with TestClient(app) as client:
         with client.websocket_connect("/ws/events") as ws:
             notice = ws.receive_json()

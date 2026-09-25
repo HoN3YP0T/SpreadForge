@@ -359,9 +359,12 @@ in `rust/accounts/src/model.rs`), not `Paper`/`Live`.
 
 ## Known gaps / honest limitations to revisit
 
-- `EmergencyHedge`/`EmergencyUnwind`/`Cancel` commands are accepted,
-  logged, and published as bus signals, but still can't actually act on a
-  *specific* live trade. Update: the orchestration loop is now embedded
+- `EmergencyHedge`/`EmergencyUnwind`/`Cancel` can't act on a *specific*
+  live trade. Update (2026-09-25 audit): they used to be *accepted* and
+  republished as bus "signals" nothing consumed - telling the operator an
+  action happened when none did. They are now refused with the reason
+  (every paper trade resolves synchronously, so nothing is ever in flight),
+  and the dashboard no longer shows buttons for them. Update: the orchestration loop is now embedded
   directly in `dashboard-bridge` (`spreadforge_orchestrator::run_embedded`,
   spawned from `main.rs` when started with `--relationships-file`), reads
   and mutates this bridge's own `AccountRegistry` (see
@@ -404,7 +407,11 @@ in `rust/accounts/src/model.rs`), not `Paper`/`Live`.
   that isn't durable isn't meaningfully "stored." See
   `docs/configuration-guide.md` Section 2.3 for the operator-facing
   version of this.
-- The frontend's account cards still apply `Fill` bus events to their
+- Update (2026-09-25 audit): the frontend no longer applies `Fill` events
+  to account balances client-side at all - account figures come only from
+  the bridge's snapshot, re-fetched (debounced) after every trade or
+  kill-switch event, on every stream reconnect, and after a lag notice.
+  Original note: the frontend's account cards applied `Fill` bus events to their
   displayed cash/position optimistically client-side
   (`src/state/reducer.ts`, `applyFillOptimistically`) as a fast first
   paint - but the bridge itself *does* now write real fills back into
@@ -421,3 +428,49 @@ in `rust/accounts/src/model.rs`), not `Paper`/`Live`.
   `OrderOutcome::Filled` `execute_opportunity` observes is captured as a
   `LegFill` and turned into a real `Event::Fill` by `record_outcome` (see
   `rust/orchestrator/src/lib.rs`) - this gap is closed.
+
+## 2026-09-25 end-to-end audit
+
+A full audit of correctness, data provenance and failure handling. The
+headline problems found, all fixed (see the commit history for detail):
+
+- **Numbers not backed by data.** Nothing wrote `opportunities`/`trades`/
+  `orders`/`fills`/`daily_pnl`, so every Core Performance figure came from
+  empty tables and displayed as 0%. The bridge now persists paper history
+  (`persist.rs`); analytics return `null` + sample sizes when there's no
+  data; daily P&L aggregates `trades`. Equity ignored held positions
+  (cash only, negative after any trade); paper ledgers are now funded,
+  book the locked settlement value of completed sets, and reconcile
+  (`equity - capital == realized P&L`). Strategy thresholds shown in the
+  dashboard were never read by the running loop; they now are, live.
+  Persistence can't lose a trade to a foreign key: the writer re-ensures
+  the config-version row a record references (a failed startup write, or
+  a reset database, used to fail every later write), and a trade whose
+  opportunity row is missing is stored unlinked, with its fills - the
+  paper ledger is rebuilt from those fills on restart.
+- **Paper P&L inflation.** A persisting mispricing was "filled" on every
+  book update against the same resting liquidity; paper fills now consume
+  the depth they take (`orchestrator/src/paper.rs`), fees are charged per
+  fill at each market's real rate, and trades need paper cash. A level the
+  feed sees removed is released (so one cancelled and re-posted between
+  evaluations counts as new liquidity), and the repeat-suppressor forgets
+  a relationship once it trades, so a genuinely replenished book isn't
+  ignored as a "repeat".
+- **Unsafe relationships.** Discovery saw only the first 100 markets
+  (Gamma's page cap), marked non-exhaustive negRisk groups as exhaustive,
+  and built curated equivalent pairs as YES+YES (a directional bet).
+- **Stale/inconsistent data.** No REST timeouts, no dead-connection
+  detection, backoff that never reset, REST refreshes overwriting newer
+  WS data; the loop now refuses unhealthy/stale/crossed data with reasons,
+  and books are checked against the exchange's own best bid/ask.
+- **Safety races.** Accounts were removed from the registry during a trade
+  (kill-switch trips could be lost); LIVE accounts could be created while
+  LIVE was locked; the global kill switch could be bypassed by creating a
+  new account and pressing Start; negative limits were accepted.
+- **Security.** Cross-site WebSocket reads and DNS rebinding were possible
+  against both loopback services; both now check Host/Origin.
+
+New status surface: `GET /status` and a `SystemStatus` event every 2s
+(feed health, loop state, persistence, kill latch), shown in the
+dashboard's System strip; `GET /books` and `GET /relationships` give the
+order book panel real market names.

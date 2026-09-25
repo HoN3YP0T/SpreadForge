@@ -269,9 +269,13 @@ A live webpage with six sections:
 3. **Opportunity Scanner** — a live list of every opportunity the
    strategy has found or rejected, updating instantly.
 4. **Live Execution** — a live list of every trade's progress through
-   the states in Section 2.7, plus buttons to cancel a trade or force an
-   emergency hedge/unwind.
-5. **Order Book** — live best-price view per market.
+   the states in Section 2.7 (each fill marked `SIM` with its fee), and a
+   History tab of trades read back from Postgres. There are no per-trade
+   cancel/hedge/unwind buttons: every PAPER trade resolves synchronously,
+   so there is never an in-flight trade for them to act on (Section 2.13).
+5. **Order Book** — live best bid/ask (with size) per watched token,
+   labelled with its market and outcome, flagged when crossed, with the
+   time since that book last changed.
 6. **Accounts** — every trading account's balance/positions/limits, a
    form to create new accounts, per-account enable/disable/mode/limits/
    credentials/kill-switch-reset controls, and capital-allocation
@@ -285,36 +289,54 @@ A live webpage with six sections:
 Nothing on the page polls the server on a timer — everything updates the
 instant it happens, over one live connection.
 
-### 2.12 The 10 real-time alerts
+### 2.12 The real-time alerts
 
 The dashboard watches for these conditions continuously and surfaces them
-the moment they're true, with a plain-English message each time:
+the moment they're true, with a plain-English message each time. The
+first group is about whether the data on screen can be trusted at all:
 
-1. **Kill Switch Tripped** — critical
-2. **Risk Check Rejected** — a proposed trade failed a hard safety check
-3. **Reconciliation Mismatch** — critical, local state disagreed with the exchange
-4. **Daily Loss Limit Warning** — an account is at 80%+ of its daily loss cap
-5. **Daily Loss Limit Breached** — critical, the cap has actually been hit
-6. **Unhedged Notional Warning** — an account is carrying too much unhedged exposure
-7. **Concurrent Trades At Capacity** — an account has hit its max simultaneous trades
-8. **Open Orders At Capacity** — an account has hit its max resting orders
-9. **Opportunity Rejection Spike** — most recent opportunities are being rejected, a sign settings may need attention
-10. **Order Book Feed Stale** — a market's price data hasn't updated recently enough to trust
+1. **Live Stream Disconnected** — critical, the dashboard's own event stream is down; nothing on screen is live
+2. **Live Stream Silent** — no event (not even the 2-second status heartbeat) has arrived recently
+3. **Live Stream Dropped Events** — the stream lagged and skipped events; the page resyncs from `/state`
+4. **Trading Loop Stopped** — critical, the orchestrator task exited (its last error is shown)
+5. **Market Data Disconnected / Silent** — critical, the Polymarket feed is down or has sent nothing for 30s; trading is gated off
+6. **Relationships File Is Old** — the traded relationships were generated long ago; markets may have changed
+7. **Database Writes Failing** — trades/audit rows are not being persisted
+8. **Global Kill Switch Tripped** — critical, the platform-wide latch is set
+
+The second group is about accounts and the strategy:
+
+9. **Kill Switch Tripped** — critical, per account
+10. **Daily Loss Limit Breached** — critical, the cap has actually been hit
+11. **Daily Loss Limit Warning** — an account is at 80%+ of its daily loss cap
+12. **Unhedged Notional Warning** — an account is carrying too much unhedged exposure
+13. **Concurrent Trades At Capacity** — an account has hit its max simultaneous trades
+14. **Open Orders At Capacity** — an account has hit its max resting orders
+15. **Risk Check Rejected** — a proposed trade failed a hard safety check
+16. **Reconciliation Mismatch** — critical, local state disagreed with the exchange
+17. **Opportunity Rejection Spike** — most recent opportunities are being rejected, a sign settings may need attention
+
+Per-book staleness is not an alert of its own: a quiet book under a
+healthy, connected feed is still current, and a book that is genuinely
+stale is refused by the strategy's data gates (it shows up as a rejected
+opportunity marked `BAD DATA`, stage `data`).
 
 ### 2.13 Every dashboard command
 
 Everything the dashboard can do goes through one single, validated,
 logged path — nothing bypasses it:
 
-- **Global**: Start, Pause, Stop New, Cancel a trade, Emergency Hedge,
-  Emergency Unwind, trip or reset the kill switch for every account at
-  once. Start/Pause/StopNew actually gate the live orchestrator loop when
-  one is running (Section 4.2a) — Stop New behaves identically to Pause
-  there, since every trade resolves synchronously within a single pass
-  rather than resting as an "existing trade" that could keep running.
-  Cancel/Emergency Hedge/Emergency Unwind are accepted, logged, and
-  published as signals, but for the same reason can't act on a specific
-  trade — see Section 4.2a for why.
+- **Global**: Start, Pause, Stop New, trip or reset the kill switch for
+  every account at once. Start/Pause/StopNew actually gate the live
+  orchestrator loop when one is running (Section 4.2a) — Stop New behaves
+  identically to Pause there, since every trade resolves synchronously
+  within a single pass rather than resting as an "existing trade" that
+  could keep running. Start is refused while the global kill switch is
+  latched. Cancel/Emergency Hedge/Emergency Unwind are **rejected** with
+  an explanation (and the rejection is audited): for the same reason
+  there is never an in-flight trade for them to act on — see Section
+  4.2a. They used to be "accepted" and did nothing, which told an
+  operator something had happened when it had not.
 - **Per account**: create, enable/disable, switch PAPER↔LIVE, set that
   account's own risk limits (capped by the platform-wide ceiling — an
   account can never be given *more* room than the platform allows), set
@@ -546,9 +568,9 @@ the kill condition isn't the same as deciding trading should resume; an
 operator sends `Start` for that.
 
 What still can't act on a specific trade: `Cancel`, `EmergencyHedge`, and
-`EmergencyUnwind` all still only publish a signal (see `command.rs`) -
-not because of a missing wiring gap this time, but because there is
-nothing to target. Every trade resolves (filled, rejected, or unwound)
+`EmergencyUnwind` are rejected with an explanation (see
+`no_in_flight_trade` in `command.rs`) - not because of a missing wiring
+gap, but because there is nothing to target. Every trade resolves (filled, rejected, or unwound)
 within the single opportunity-processing pass that started it; there is
 never a resting order or an open position waiting across loop iterations
 for one of these commands to find by trade id. Closing that would need a
@@ -556,11 +578,15 @@ fundamentally different execution model (resting orders, not FOK), which
 is out of scope here.
 
 `GET /state` (see Section 2.11) exposes this loop's live counters under
-`orchestrator: { running, execute_enabled, feed_events_processed,
-opportunities_found, trades_complete, trades_unwound,
-trades_unwind_failed, total_realized_pnl }` - `running: false` with all
-zero counters means the bridge was started without
-`--relationships-file`, not that something is broken.
+`orchestrator: { configured, running, execute_enabled, evaluations,
+feed_events_processed, opportunities_found, opportunities_rejected,
+trades_complete, trades_unwound, trades_unwind_failed,
+total_realized_pnl, total_fees, persist_dropped, last_error, info }`, and
+the same block plus the feed's health (`feed`) and persistence status
+arrive every 2 seconds as a `SystemStatus` event. `configured: false`
+means the bridge was started without `--relationships-file` (counters
+stay at zero because nothing runs); `configured: true, running: false`
+means the loop exited and `last_error` says why.
 
 ### 4.3 The safe milestone: PAPER-mode live scanning (done)
 

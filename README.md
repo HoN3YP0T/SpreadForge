@@ -49,27 +49,50 @@ If you keep these four points in mind, everything below will make sense.
   a mispricing, and (in PAPER mode) simulates the trade against the real
   order book — no real money, no real order ever placed. See "How to
   actually wire this up live" below.
+- **Data it won't trade on** — an opportunity is only believed if the
+  price feed is healthy, every leg's book is current (confirmed by the
+  live subscription, or fresh enough), no book is crossed, the size
+  meets the exchange's minimum order size, and it wouldn't take more
+  than a set share of the visible depth. Each local order book is also
+  checked against the best bid/ask Polymarket reports alongside every
+  update; a mismatch triggers a resync (or the book is dropped) instead
+  of trading on a silently wrong book. Rejections say exactly why.
+- **Paper results that don't flatter themselves** — each market's real
+  taker fee (from Polymarket's own fee schedule) is charged per fill; a
+  simulated fill "uses up" the book liquidity it took, so a lingering
+  mispricing isn't re-filled against the same orders over and over; and
+  a trade needs enough paper cash in the account.
 - **Live dashboard** — a dark, trading-terminal-style webpage showing:
-  - overall status (running/paused), a kill switch, and a live connection
-    light
-  - performance numbers (win rate, average edge, daily profit/loss)
-  - a live feed of opportunities the strategy would have acted on
-  - a live feed of trade progress and fills
-  - a live order book view
+  - overall status (running/paused/unknown), a kill switch, and a live
+    connection light that also turns amber if the stream goes quiet
+  - a **System strip** showing where every number comes from and whether
+    it's current: market-data feed health, the trading loop's state and
+    counters, whether history is being saved, and how old the status is
+  - performance numbers computed from the persisted paper-trade history
+    (with sample sizes; "—" when there's no data, never a fake 0%)
+  - a live feed of opportunities, each expandable to its full cost
+    breakdown (per-leg best ask, VWAP, fees, book age), plus every
+    rejection with its reason
+  - a live feed of trade outcomes and fills, and a trade history tab
+  - a live order book view with readable market names
   - an accounts panel: create accounts, turn them on/off, set limits,
     save each account's own Polymarket API credentials (encrypted before
     they're ever written to disk — see below), reset a tripped kill
     switch, and split capital between them
-- **Real-time alerts** — 10 built-in warning types (kill switch tripped,
-  a risk check failed, daily loss limit approaching, stale market data,
-  and more), all appearing instantly, no page refresh needed
+- **Real-time alerts** — built-in conditions covering data health (live
+  stream down or silent, market feed disconnected, trading loop stopped,
+  database writes failing, relationships file out of date) as well as
+  trading risk (kill switch tripped, a risk check failed, daily loss limit
+  approaching/breached, capacity limits), all appearing instantly
 - **Hard safety limits, enforced in code, not just suggested** — every
   account has its own maximum order size, maximum exposure, maximum
   daily loss, etc. A dashboard command that tries to exceed those limits
   is rejected with a clear reason, and it's impossible to bypass this
   from the web UI
 - **Kill switch** — one click stops all new trades instantly, globally or
-  per account; it never clears itself, only an explicit reset does
+  per account; it never clears itself, only an explicit reset does. While
+  the global switch is tripped, Start is refused and newly created
+  accounts start tripped too, so a halt can't be routed around
 - **Full audit trail** — every command anyone issues from the dashboard
   is written to the database with who did it and when; a submitted API
   credential is redacted before that row is ever written, so the audit
@@ -82,7 +105,10 @@ If you keep these four points in mind, everything below will make sense.
   to set up to use this
 - **Analytics** — the same profit/loss and performance numbers a backtest
   or research script computes are the exact numbers the dashboard shows
-  (one shared source of truth, not two separate calculations)
+  (one shared source of truth, not two separate calculations), computed
+  over the paper trades the bridge now actually records in PostgreSQL
+  (opportunities, trades, orders, per-level fills) - and each paper
+  account's ledger is rebuilt from that history after a restart
 
 ## What it can't do yet
 
@@ -96,6 +122,13 @@ If you keep these four points in mind, everything below will make sense.
 - Let more than one person use it without them sharing the same computer
   or tunnel (no login/accounts-for-humans system yet — "accounts" in this
   project means *trading* accounts, not user logins)
+- Model everything a real fill would face: a paper fill assumes it would
+  have been first in line at the price levels it takes, and latency is
+  only covered by the slippage buffer. Positions are valued at the
+  settlement value a completed set locks in (or zero for leftover
+  one-sided exposure) - never marked to a live price
+- Show a real balance for a LIVE account (no exchange balance sync
+  exists; the dashboard says so instead of showing zeros)
 
 ---
 
@@ -146,10 +179,12 @@ without ever weakening those safety checks:
 
 ## Which markets does it scan? Can I choose?
 
-**Today, if you ran the discovery step, it would look at every single
-active market on Polymarket** — sports, politics, crypto, everything.
-There's no "only watch sports" switch yet. Here's exactly how it decides
-what's tradable:
+**Polymarket lists well over 100,000 open markets** (checked live), far
+more than one price-feed connection can usefully watch, so discovery is
+scoped by default to the **500 most liquid markets with at least $10,000
+of liquidity that haven't passed their end date**. Change that with
+`--min-liquidity`, `--min-volume`, `--max-markets` (0 = no cap) and
+`--include-expired`. Here's exactly how it decides what's tradable:
 
 1. **Every market's own YES vs. NO** — automatic, for literally every
    active market. If "Team A wins?" exists, its YES and NO sides are
@@ -157,17 +192,24 @@ what's tradable:
    so this needs no review.
 2. **Groups of markets that are mutually exclusive by design** — e.g.
    "Which team wins the championship?" split into one market per team.
-   Automatic *only* when Polymarket itself has already grouped them
-   on-chain as mutually-exclusive-and-exhaustive — never guessed from
-   the market names.
+   Automatic *only* when Polymarket itself has grouped them on-chain
+   (a shared `negRiskMarketID`) **and** the whole parent event checks
+   out as complete: it isn't an "augmented" event (those can add
+   outcomes later and carry placeholder/"Other" outcomes), and every one
+   of its outcomes is either a tradable leg or has already resolved NO.
+   Buying every listed outcome only guarantees a payout if nothing else
+   can win - many real events fail this, and are left for review.
 3. **Two separately-listed markets that are secretly the same bet** —
    **never automatic**, on purpose, even if the two markets' wording
    looks identical. This is the one place a human actually has to
    approve something: add an entry to
    `python/spreadforge/validation/curated_relationships.json` naming the
-   two exact markets, who checked them, and why. Nothing else can ever
-   turn this on for a pair of markets — that's a deliberate safety rule,
-   not a missing feature.
+   two exact markets, which outcome of each to buy, who checked them, and
+   why. The two legs must be opposite outcomes (YES of one, NO of the
+   other) - YES on two equivalent markets pays 0 or 2, a bet, not an
+   arbitrage, and is refused. Nothing else can ever turn this on for a
+   pair of markets — that's a deliberate safety rule, not a missing
+   feature.
 
 To see what it would currently find (this only reads public data, it
 doesn't trade anything):
@@ -178,14 +220,8 @@ python -m spreadforge.discovery --out-dir config/relationships
 ```
 This writes `config/relationships/relationships-latest.json` — a list of
 everything it found and whether each one is `TRADABLE` or
-`NEEDS_REVIEW`.
-
-**Restricting it to specific markets/categories isn't built yet.**
-Polymarket's API does support filtering by category, so this would mean
-adding a filter into `python/spreadforge/discovery/gamma_client.py`'s
-`get_all_current_markets()` (e.g. only pull `tag=politics`) — a
-reasonably small, well-contained change if you want it, just not
-something that exists today.
+`NEEDS_REVIEW` (with the reason), plus each market's own taker fee rate.
+It takes about half a minute with the default scope.
 
 ## How to actually wire this up live
 
@@ -203,10 +239,12 @@ cargo run -p hotpath --bin hotpath -- \
   --relationships-file config/relationships/relationships-latest.json
 ```
 
-**Verified against Polymarket's real, live production WebSocket** while
-building this (not a mock): connected, subscribed to 200 real tokens
-across 102 real relationships, and processed 2,116 real book/price
-updates cleanly. That live check caught and fixed two real bugs in how
+**Verified against Polymarket's real, live production WebSocket** (not a
+mock): most recently subscribed to 928 real tokens across 464
+relationships and processed thousands of updates with zero parse errors;
+the book-consistency check caught and repaired two real desynced books
+along the way. An earlier run had processed 2,116 updates across 200
+tokens. That live check caught and fixed two real bugs in how
 the feed parsed Polymarket's actual message format (a field name docs
 research had gotten wrong) — see `docs/polymarket-api-notes.md` for the
 full correction. Zero arbitrage opportunities were found in that run,
