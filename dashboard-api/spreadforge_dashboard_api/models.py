@@ -11,12 +11,21 @@ from __future__ import annotations
 
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class CommandRequest(BaseModel):
-    actor: str = Field(..., min_length=1, description="Identity of whoever/whatever issued the command")
+    actor: str = Field(
+        ..., min_length=1, max_length=128, description="Identity of whoever/whatever issued the command"
+    )
     command: dict[str, Any] = Field(..., description="A DashboardCommand, tagged by its 'type' field")
+
+    @field_validator("command")
+    @classmethod
+    def _has_type(cls, v: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(v.get("type"), str) or not v["type"]:
+            raise ValueError("command must carry a non-empty string 'type'")
+        return v
 
 
 class CommandResponse(BaseModel):
@@ -29,3 +38,5 @@ class CommandResponse(BaseModel):
 class HealthResponse(BaseModel):
     api: bool
     bridge: bool
+    # Analytics database reachable (analytics routes return 503 otherwise).
+    database: bool

@@ -47,7 +47,7 @@ class Settings:
                 "POLYMARKET_CLOB_API_URL", "https://clob.polymarket.com"
             ),
             polymarket_clob_ws_url=os.environ.get(
-                "POLYMARKET_CLOB_WS_URL", "wss://ws-subscriptions-clob.polymarket.com/ws"
+                "POLYMARKET_CLOB_WS_URL", "wss://ws-subscriptions-clob.polymarket.com/ws/market"
             ),
             polymarket_api_key=os.environ.get("POLYMARKET_API_KEY"),
             polymarket_api_secret=os.environ.get("POLYMARKET_API_SECRET"),

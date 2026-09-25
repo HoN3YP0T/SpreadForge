@@ -19,6 +19,10 @@ def _load_dotenv_if_present() -> None:
 _load_dotenv_if_present()
 
 
+def _csv_env(name: str) -> list[str]:
+    return [v.strip() for v in os.environ.get(name, "").split(",") if v.strip()]
+
+
 @dataclass(frozen=True)
 class Settings:
     bridge_url: str
@@ -26,6 +30,19 @@ class Settings:
     bind_host: str
     bind_port: int
     database_url: str
+
+    @staticmethod
+    def extra_allowed_hosts() -> list[str]:
+        """Additional Host header values to accept besides loopback names
+        (comma-separated ``DASHBOARD_API_ALLOWED_HOSTS``) - e.g. a private
+        tunnel hostname. Loopback-only is the default and the norm."""
+        return _csv_env("DASHBOARD_API_ALLOWED_HOSTS")
+
+    @staticmethod
+    def extra_allowed_origins() -> list[str]:
+        """Additional browser origins allowed to open /ws/events
+        (comma-separated ``DASHBOARD_API_ALLOWED_ORIGINS``)."""
+        return _csv_env("DASHBOARD_API_ALLOWED_ORIGINS")
 
     @classmethod
     def from_env(cls) -> "Settings":

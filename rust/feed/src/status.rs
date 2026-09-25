@@ -15,7 +15,9 @@ pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-#[derive(Debug, Default)]
+const NO_LATENCY: i64 = i64::MIN;
+
+#[derive(Debug)]
 pub struct FeedStatus {
     connected: AtomicBool,
     connected_since_ms: AtomicI64,
@@ -25,6 +27,8 @@ pub struct FeedStatus {
     /// Last applied market-data message (book snapshot or price change).
     last_market_data_ms: AtomicI64,
     /// Most recent observed exchange-timestamp -> local-receipt delay.
+    /// Signed: a negative value means the exchange clock is ahead of ours
+    /// (clock skew), which is itself worth seeing. `NO_LATENCY` = never set.
     last_exchange_latency_ms: AtomicI64,
     messages_received: AtomicU64,
     parse_errors: AtomicU64,
@@ -70,6 +74,27 @@ pub const FEED_SILENCE_LIMIT_MS: i64 = 30_000;
 
 fn opt(ms: i64) -> Option<i64> {
     (ms > 0).then_some(ms)
+}
+
+impl Default for FeedStatus {
+    fn default() -> Self {
+        Self {
+            connected: AtomicBool::new(false),
+            connected_since_ms: AtomicI64::new(0),
+            last_message_ms: AtomicI64::new(0),
+            last_market_data_ms: AtomicI64::new(0),
+            last_exchange_latency_ms: AtomicI64::new(NO_LATENCY),
+            messages_received: AtomicU64::new(0),
+            parse_errors: AtomicU64::new(0),
+            reconnects: AtomicU64::new(0),
+            resyncs_ok: AtomicU64::new(0),
+            resync_failures: AtomicU64::new(0),
+            last_resync_ok_ms: AtomicI64::new(0),
+            desyncs_detected: AtomicU64::new(0),
+            subscribed_tokens: AtomicU64::new(0),
+            last_error: Mutex::new(None),
+        }
+    }
 }
 
 impl FeedStatus {
@@ -126,7 +151,7 @@ impl FeedStatus {
         self.last_market_data_ms.store(now, Ordering::Relaxed);
         if let Some(ts) = exchange_ts_ms {
             self.last_exchange_latency_ms
-                .store((now - ts).max(0), Ordering::Relaxed);
+                .store(now - ts, Ordering::Relaxed);
         }
     }
 
@@ -163,7 +188,10 @@ impl FeedStatus {
             last_message_age_ms: last_message.map(|t| now - t),
             last_market_data_ms: last_market_data,
             last_market_data_age_ms: last_market_data.map(|t| now - t),
-            last_exchange_latency_ms: opt(self.last_exchange_latency_ms.load(Ordering::Relaxed)),
+            last_exchange_latency_ms: match self.last_exchange_latency_ms.load(Ordering::Relaxed) {
+                NO_LATENCY => None,
+                v => Some(v),
+            },
             messages_received: self.messages_received.load(Ordering::Relaxed),
             parse_errors: self.parse_errors.load(Ordering::Relaxed),
             reconnects: self.reconnects.load(Ordering::Relaxed),
@@ -199,6 +227,15 @@ mod tests {
         let now = now_ms();
         assert!(s.is_healthy(now));
         assert!(!s.is_healthy(now + FEED_SILENCE_LIMIT_MS + 1));
+    }
+
+    #[test]
+    fn exchange_latency_is_reported_even_when_the_exchange_clock_is_ahead() {
+        let s = FeedStatus::new();
+        assert_eq!(s.snapshot().last_exchange_latency_ms, None);
+        s.mark_market_data(Some(now_ms() + 5_000));
+        let latency = s.snapshot().last_exchange_latency_ms.unwrap();
+        assert!(latency < 0, "clock skew must be visible, got {latency}");
     }
 
     #[test]

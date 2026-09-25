@@ -18,9 +18,25 @@ from sqlalchemy.orm import Session
 from spreadforge.common.config import Settings
 
 
+def normalize_database_url(url: str) -> str:
+    """Pin the driver this project actually depends on (psycopg2).
+
+    SQLAlchemy 2.1 changed the default driver for a bare ``postgresql://``
+    URL from psycopg2 to psycopg (v3), which isn't installed - so with the
+    unpinned ``SQLAlchemy>=2.0`` dependency a fresh install failed every
+    database call with ``ModuleNotFoundError: psycopg``. ``postgres://``
+    (a common alias SQLAlchemy doesn't accept at all) is normalized too. An
+    explicit ``postgresql+<driver>://`` is left alone.
+    """
+    for prefix in ("postgresql://", "postgres://"):
+        if url.startswith(prefix):
+            return "postgresql+psycopg2://" + url[len(prefix):]
+    return url
+
+
 def make_engine(settings: Settings | None = None) -> Engine:
     settings = settings or Settings.from_env()
-    return create_engine(settings.database_url, pool_pre_ping=True)
+    return create_engine(normalize_database_url(settings.database_url), pool_pre_ping=True)
 
 
 @contextmanager

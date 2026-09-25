@@ -32,6 +32,10 @@ class Leg(BaseModel):
     outcome: str
     market_condition_id: str
     market_slug: str | None = None
+    # The market's own taker fee rate in bps as reported by Gamma, or None
+    # when it couldn't be determined (the hot path then assumes its
+    # conservative default rather than zero).
+    fee_rate_bps: int | None = None
 
 
 class Relationship(BaseModel):

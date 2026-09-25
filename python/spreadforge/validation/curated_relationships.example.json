@@ -4,13 +4,13 @@
       "type": "VERIFIED_EQUIVALENT",
       "legs": [
         { "condition_id": "0xEXAMPLE_CONDITION_ID_A", "outcome": "YES" },
-        { "condition_id": "0xEXAMPLE_CONDITION_ID_B", "outcome": "YES" }
+        { "condition_id": "0xEXAMPLE_CONDITION_ID_B", "outcome": "NO" }
       ],
       "settlement_value": "1.0",
       "verified_by": "analyst@example.com",
       "verified_at": "2026-01-01T00:00:00Z",
       "resolution_source": "https://docs.polymarket.com/... (paste the exact resolution criteria URL/quote for both markets here)",
-      "notes": "EXAMPLE ONLY - not a real curated relationship. Replace with an entry backed by an actual side-by-side read of both markets' resolution criteria before use."
+      "notes": "EXAMPLE ONLY - not a real curated relationship. Two markets that resolve on the same event are hedged by YES on one plus NO on the other (exactly one pays 1). YES on both would pay 0 or 2 - a directional bet, which classify.py refuses. Replace with an entry backed by an actual side-by-side read of both markets' resolution criteria before use."
     }
   ]
 }
