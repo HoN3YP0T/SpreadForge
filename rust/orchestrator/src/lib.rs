@@ -639,6 +639,13 @@ impl RepeatSuppressor {
             .insert(relationship_id.to_string(), (now, fingerprint));
         true
     }
+
+    /// After a trade the book it traded against has changed (at least in
+    /// the paper ledger's view): an identical-looking opportunity next is
+    /// new liquidity, not a repeat, and must not be suppressed.
+    fn forget(&mut self, relationship_id: &str) {
+        self.last.remove(relationship_id);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -924,6 +931,8 @@ struct LoopState {
     probe_size: Size,
     paper: paper::PaperLiquidity,
     suppressor: RepeatSuppressor,
+    /// Level removals observed by the feed since the last batch.
+    level_removals: Option<spreadforge_feed::LevelRemovalSink>,
 }
 
 impl LoopState {
@@ -953,6 +962,16 @@ async fn process_batch(state: &mut LoopState, h: &EmbeddedHandles, batch: &[Feed
     let now = Utc::now();
     let feed_gate = gates::feed_gate(&h.feed_status, now.timestamp_millis());
     let store_guard = h.store.read().await;
+    // Drained only once the read guard is held: the feed records removals
+    // under the store's write lock, so exactly the removals this snapshot
+    // reflects are released - one landing between a drain and the snapshot
+    // would otherwise release liquidity this batch is about to consume.
+    if let Some(sink) = &state.level_removals {
+        let removals: Vec<_> = std::mem::take(&mut *sink.lock().unwrap());
+        for (token, side, price) in removals {
+            state.paper.release_level(&token, side, price);
+        }
+    }
 
     // Cloned (they're small) so `state` can be mutated while iterating.
     let touched: Vec<Relationship> = state.touched(batch).into_iter().cloned().collect();
@@ -1153,6 +1172,9 @@ async fn process_batch(state: &mut LoopState, h: &EmbeddedHandles, batch: &[Feed
         for fill in outcome.fills() {
             state.paper.record(&fill.token_id, fill.side, &fill.levels);
         }
+        if !outcome.fills().is_empty() {
+            state.suppressor.forget(&relationship.id);
+        }
 
         // Phase 3: settle + book under the registry lock.
         let closed_at = Utc::now();
@@ -1286,6 +1308,7 @@ pub async fn run_prepared(
         },
     );
 
+    let level_removals: spreadforge_feed::LevelRemovalSink = Default::default();
     let engine = FeedEngine::new(
         FeedEngineConfig {
             ws_url: normalize_market_ws_url(&ws_url),
@@ -1295,7 +1318,8 @@ pub async fn run_prepared(
         h.store.clone(),
     )
     .with_event_bus(h.bus.clone())
-    .with_status(h.feed_status.clone());
+    .with_status(h.feed_status.clone())
+    .with_level_removal_sink(level_removals.clone());
     let (tx, mut rx) = tokio::sync::mpsc::channel::<FeedEvent>(4096);
     let feed_tokens = prepared.tokens.clone();
     tokio::spawn(async move {
@@ -1311,6 +1335,7 @@ pub async fn run_prepared(
         probe_size,
         paper: paper::PaperLiquidity::new(),
         suppressor: RepeatSuppressor::default(),
+        level_removals: Some(level_removals),
     };
     let mut heartbeat = tokio::time::interval(Duration::from_secs(60));
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

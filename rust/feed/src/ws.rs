@@ -122,7 +122,18 @@ pub struct FeedEngine {
     status: Arc<FeedStatus>,
     sync: Mutex<HashMap<TokenId, TokenSync>>,
     pending_book_updates: Arc<Mutex<HashSet<TokenId>>>,
+    level_removals: Option<LevelRemovalSink>,
 }
+
+/// Every price level a `price_change` removed (size 0), in arrival order,
+/// for a consumer that must observe removals as they happen rather than
+/// infer them from the book's state later - a level removed and re-posted
+/// between two reads is otherwise invisible. The consumer drains it.
+pub type LevelRemovalSink = Arc<Mutex<Vec<(TokenId, spreadforge_book::BookSide, Price)>>>;
+
+/// Upper bound on undrained removals kept, so a sink nobody drains can't
+/// grow without limit.
+const MAX_PENDING_REMOVALS: usize = 100_000;
 
 impl FeedEngine {
     pub fn new(cfg: FeedEngineConfig, store: Arc<RwLock<BookStore>>) -> Self {
@@ -135,7 +146,13 @@ impl FeedEngine {
             status: Arc::new(FeedStatus::new()),
             sync: Mutex::new(HashMap::new()),
             pending_book_updates: Arc::new(Mutex::new(HashSet::new())),
+            level_removals: None,
         }
+    }
+
+    pub fn with_level_removal_sink(mut self, sink: LevelRemovalSink) -> Self {
+        self.level_removals = Some(sink);
+        self
     }
 
     pub fn with_event_bus(mut self, bus: EventBus) -> Self {
@@ -637,6 +654,14 @@ impl FeedEngine {
                                 }
                             }
                             spreadforge_book::ApplyOutcome::Applied => {
+                                if size.is_zero() {
+                                    if let Some(sink) = &self.level_removals {
+                                        let mut removals = sink.lock().unwrap();
+                                        if removals.len() < MAX_PENDING_REMOVALS {
+                                            removals.push((token_id.clone(), side, price));
+                                        }
+                                    }
+                                }
                                 let book = store.get(&token_id).expect("just applied");
                                 consistent_after.insert(
                                     token_id.clone(),

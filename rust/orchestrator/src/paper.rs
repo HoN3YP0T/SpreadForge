@@ -140,6 +140,21 @@ impl PaperLiquidity {
         Some(out)
     }
 
+    /// The exchange removed this level entirely (every resting order there
+    /// is gone), so anything at that price afterwards is new liquidity -
+    /// release whatever the simulation consumed there. Called for every
+    /// removal the feed observes, so a level cancelled and re-posted between
+    /// two evaluations isn't mistaken for the same, already-used liquidity.
+    pub fn release_level(&mut self, token: &TokenId, side: BookSide, price: Price) {
+        let key = (token.clone(), side);
+        if let Some(levels) = self.consumed.get_mut(&key) {
+            levels.remove(&price);
+            if levels.is_empty() {
+                self.consumed.remove(&key);
+            }
+        }
+    }
+
     /// Records the per-level consumption of a simulated fill.
     pub fn record(&mut self, token: &TokenId, taker_side: Side, levels: &[(Price, Size)]) {
         let entry = self
@@ -241,6 +256,22 @@ mod tests {
             FeedTimestamp::now(),
         );
         assert!(paper.effective_store(&st, &[&token]).is_none());
+    }
+
+    #[test]
+    fn an_observed_removal_releases_consumption_even_if_the_level_is_back() {
+        let st = store(&[(dec!(0.40), dec!(10))]);
+        let token = TokenId::from("t");
+        let mut paper = PaperLiquidity::new();
+        paper.record(&token, Side::Buy, &[(p(dec!(0.40)), s(dec!(10)))]);
+        // The level was cleared and re-posted between evaluations: the book
+        // looks identical, but the feed saw the removal.
+        paper.release_level(&token, BookSide::Ask, p(dec!(0.40)));
+        assert!(paper.effective_store(&st, &[&token]).is_none());
+        // A removal on the other side of the book changes nothing.
+        paper.record(&token, Side::Buy, &[(p(dec!(0.40)), s(dec!(10)))]);
+        paper.release_level(&token, BookSide::Bid, p(dec!(0.40)));
+        assert!(paper.effective_store(&st, &[&token]).is_some());
     }
 
     #[test]

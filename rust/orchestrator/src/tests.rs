@@ -650,6 +650,7 @@ async fn harness(execute: bool, capital: Decimal) -> Harness {
             probe_size: Size::new(dec!(10)).unwrap(),
             paper: paper::PaperLiquidity::new(),
             suppressor: RepeatSuppressor::default(),
+            level_removals: Some(Default::default()),
         },
         handles,
         rx,
@@ -728,6 +729,34 @@ async fn an_executed_trade_consumes_the_liquidity_it_used() {
     }
     assert_eq!(h.handles.stats.trades_complete.load(Ordering::Relaxed), 1);
     assert!(drain(&mut h.rx).is_empty());
+}
+
+#[tokio::test]
+async fn a_level_cancelled_and_reposted_between_batches_is_new_liquidity() {
+    let mut h = harness(true, dec!(100)).await;
+    process_batch(&mut h.state, &h.handles, &[feed_event("yes")]).await;
+    assert_eq!(h.handles.stats.trades_complete.load(Ordering::Relaxed), 1);
+
+    // The feed observed both asks being removed and re-posted at the same
+    // price and size before the next batch - the book looks unchanged.
+    {
+        let sink = h.state.level_removals.clone().unwrap();
+        let mut removals = sink.lock().unwrap();
+        removals.push((
+            TokenId::from("yes"),
+            BookSide::Ask,
+            Price::new(dec!(0.45)).unwrap(),
+        ));
+        removals.push((
+            TokenId::from("no"),
+            BookSide::Ask,
+            Price::new(dec!(0.50)).unwrap(),
+        ));
+    }
+    // Identical in value to the first opportunity, but new liquidity - it
+    // must not be suppressed as a repeat.
+    process_batch(&mut h.state, &h.handles, &[feed_event("yes")]).await;
+    assert_eq!(h.handles.stats.trades_complete.load(Ordering::Relaxed), 2);
 }
 
 #[tokio::test]
