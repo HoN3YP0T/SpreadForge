@@ -3,8 +3,9 @@
 Dark trading-terminal UI for the SpreadForge multi-account dashboard.
 React + TypeScript + Vite, no state-management or charting libraries -
 live data comes entirely from `dashboard-api`'s `GET /api/state` (fetched
-once, plus after any accepted mutation command) and `GET /ws/events`
-(every update after). Nothing here polls a REST endpoint on a timer, and
+on load, on every stream reconnect, after trade/kill-switch events and
+accepted commands) and `GET /ws/events` (every update after, delivered to
+React in ~150ms batches). Nothing here polls a REST endpoint on a timer, and
 nothing here writes state directly - every control posts to
 `dashboard-api`'s `POST /api/command`, which forwards to
 `dashboard-bridge`'s `POST /command`, the sole validated/atomic/audited
@@ -12,17 +13,22 @@ mutation path.
 
 ## Panels
 
-- **Top status bar** - connection status, trading status controls
-  (Start/Pause/Stop New), live-mode lock indicator, global kill switch
-  trip/reset, command version, clock.
-- **Core Performance** - analytics summary and daily P&L (from
-  `python/spreadforge/analytics/metrics.py` via `dashboard-api`), plus
-  strategy threshold controls.
-- **Opportunity Scanner** - live feed of `OpportunityFound`/
-  `OpportunityRejected` bus events.
-- **Live Execution** - live feed of `StateTransition`/`Fill` bus events,
-  plus Cancel/EmergencyHedge/EmergencyUnwind controls.
-- **Order Book** - live best bid/ask per token from `BookUpdate` events.
+- **Top status bar** - live-stream status (amber when the heartbeat goes
+  quiet), trading status (`STATUS UNKNOWN` until the bridge reports one),
+  Start/Pause/Stop New, live-mode lock indicator, global kill switch
+  trip/reset (reason required), command version, clock.
+- **System strip** - where every number comes from: market-data feed
+  health, trading-loop state and counters, whether history is persisted,
+  and how old the status is. Pushed by the bridge every ~2s.
+- **Core Performance** - analytics over persisted paper trades (with
+  sample sizes; "—" when there's no data) and daily P&L, plus the live
+  strategy thresholds form (fields the loop doesn't enforce are marked).
+- **Opportunity Scanner** - live `OpportunityFound`/`OpportunityRejected`
+  events; click a row for the full cost breakdown or rejection reason.
+- **Execution** - live trade outcomes (with realized P&L) and simulated
+  fills (with fees), plus a History tab of persisted trades.
+- **Order Book** - top of book per token with market names, sizes, and
+  time since last change; crossed books are flagged.
 - **Accounts** - per-account balances/positions/risk state, account
   creation, enable/disable/mode/limits/kill-switch-reset controls, and
   capital allocation (manual/automatic).

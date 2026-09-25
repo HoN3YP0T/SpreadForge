@@ -4,7 +4,7 @@ import { fmtTime } from "../format";
 
 export function AlertsBar({ alerts }: { alerts: Alert[] }) {
   const [expanded, setExpanded] = useState(false);
-  const critical = alerts.filter((a) => a.severity === "critical").length;
+  const critical = alerts.filter((a) => a.severity === "critical");
   const warning = alerts.filter((a) => a.severity === "warning").length;
 
   if (alerts.length === 0) {
@@ -15,20 +15,24 @@ export function AlertsBar({ alerts }: { alerts: Alert[] }) {
     );
   }
 
+  const sorted = [...critical, ...alerts.filter((a) => a.severity === "warning")];
   return (
     <div className="alerts-bar">
       <button className="alerts-toggle" onClick={() => setExpanded((e) => !e)}>
-        {critical > 0 && <span className="badge badge-red">{critical} critical</span>}
+        {critical.length > 0 && <span className="badge badge-red">{critical.length} critical</span>}
         {warning > 0 && <span className="badge badge-amber">{warning} warning</span>}
-        <span className="dim">{expanded ? "hide" : "show"}</span>
+        {!expanded && critical[0] && (
+          <span className="alert-message">
+            {critical[0].title}: {critical[0].message}
+          </span>
+        )}
+        <span className="dim">{expanded ? "hide" : "show all"}</span>
       </button>
       {expanded && (
         <div className="alerts-list">
-          {alerts.map((a) => (
+          {sorted.map((a) => (
             <div key={a.key} className={`alert-row alert-${a.severity}`}>
-              <span className={`badge ${a.severity === "critical" ? "badge-red" : "badge-amber"}`}>
-                {a.title}
-              </span>
+              <span className={`badge ${a.severity === "critical" ? "badge-red" : "badge-amber"}`}>{a.title}</span>
               <span className="alert-message">{a.message}</span>
               <span className="dim mono">{fmtTime(a.at)}</span>
             </div>

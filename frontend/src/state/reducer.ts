@@ -1,15 +1,18 @@
 import type {
   AccountSnapshot,
-  BusEvent,
+  BookTop,
   FillEvent,
   KillSwitchResetEvent,
   KillSwitchTriggeredEvent,
   OpportunityFoundEvent,
   OpportunityRejectedEvent,
   ReconciliationResultEvent,
+  RelationshipCatalog,
   RiskCheckEvent,
   StateSnapshot,
   StateTransitionEvent,
+  StreamFrame,
+  SystemStatus,
   TokenId,
 } from "../types";
 
@@ -19,150 +22,209 @@ export interface BookRow {
   token_id: TokenId;
   best_bid: string | null;
   best_ask: string | null;
+  best_bid_size: string | null;
+  best_ask_size: string | null;
+  // Time of the book's last change as reported by the bridge.
   at: string;
+}
+
+export interface StreamHealth {
+  lagEvents: number;
+  lastLagAt: string | null;
+  lastError: string | null;
+  lastErrorAt: string | null;
 }
 
 export interface DashboardState {
   snapshot: StateSnapshot | null;
+  // Freshest system status we have (snapshot or heartbeat) and the local
+  // time it arrived - lets the UI tell "fresh" from "last known".
+  system: SystemStatus | null;
+  systemReceivedAt: number | null;
+  // Authoritative per-account state: only ever replaced from /api/state
+  // (bus events only flip the kill-switch flag ahead of the next refresh).
   accounts: Record<string, AccountSnapshot>;
   books: Record<TokenId, BookRow>;
+  relationships: RelationshipCatalog | null;
   opportunities: Array<OpportunityFoundEvent | OpportunityRejectedEvent>;
   executions: Array<StateTransitionEvent | FillEvent>;
   riskChecks: RiskCheckEvent[];
   killSwitchEvents: Array<KillSwitchTriggeredEvent | KillSwitchResetEvent>;
   reconciliations: ReconciliationResultEvent[];
   lastEventAt: string | null;
+  stream: StreamHealth;
 }
 
 export const initialDashboardState: DashboardState = {
   snapshot: null,
+  system: null,
+  systemReceivedAt: null,
   accounts: {},
   books: {},
+  relationships: null,
   opportunities: [],
   executions: [],
   riskChecks: [],
   killSwitchEvents: [],
   reconciliations: [],
   lastEventAt: null,
+  stream: { lagEvents: 0, lastLagAt: null, lastError: null, lastErrorAt: null },
 };
 
 export type DashboardAction =
-  | { kind: "snapshot"; snapshot: StateSnapshot }
-  | { kind: "event"; event: BusEvent };
+  | { kind: "snapshot"; snapshot: StateSnapshot; receivedAt: number }
+  | { kind: "frames"; frames: StreamFrame[]; receivedAt: number }
+  | { kind: "books"; books: BookTop[] }
+  | { kind: "relationships"; catalog: RelationshipCatalog | null };
 
-function prepend<T>(list: T[], item: T): T[] {
-  return [item, ...list].slice(0, FEED_CAP);
-}
-
-// Best-effort optimistic display delta only - not authoritative. The
-// bridge's real per-account balances are re-synced by re-fetching /state
-// (see useDashboardState.refreshSnapshot), since no orchestrator currently
-// writes fills back into AccountContext.balances on its own.
-function applyFillOptimistically(account: AccountSnapshot, fill: FillEvent): AccountSnapshot {
-  const signedSize = fill.side === "BUY" ? Number(fill.size) : -Number(fill.size);
-  const cashDelta = fill.side === "BUY" ? -Number(fill.price) * Number(fill.size) : Number(fill.price) * Number(fill.size);
-  const prevPosition = Number(account.positions[fill.token_id] ?? "0");
-  return {
-    ...account,
-    cash_balance: (Number(account.cash_balance) + cashDelta).toString(),
-    positions: {
-      ...account.positions,
-      [fill.token_id]: (prevPosition + signedSize).toString(),
-    },
-  };
+function prependAll<T>(list: T[], items: T[]): T[] {
+  if (items.length === 0) return list;
+  return [...items.reverse(), ...list].slice(0, FEED_CAP);
 }
 
 export function dashboardReducer(state: DashboardState, action: DashboardAction): DashboardState {
-  if (action.kind === "snapshot") {
-    const accounts: Record<string, AccountSnapshot> = {};
-    for (const acct of action.snapshot.accounts) {
-      accounts[acct.account.id] = acct;
+  switch (action.kind) {
+    case "snapshot": {
+      const accounts: Record<string, AccountSnapshot> = {};
+      for (const acct of action.snapshot.accounts) accounts[acct.account.id] = acct;
+      return {
+        ...state,
+        snapshot: action.snapshot,
+        accounts,
+        system: action.snapshot.system,
+        systemReceivedAt: action.receivedAt,
+      };
     }
-    return { ...state, snapshot: action.snapshot, accounts };
+    case "books": {
+      const books: Record<TokenId, BookRow> = {};
+      for (const b of action.books) {
+        books[b.token_id] = {
+          token_id: b.token_id,
+          best_bid: b.best_bid,
+          best_ask: b.best_ask,
+          best_bid_size: b.best_bid_size,
+          best_ask_size: b.best_ask_size,
+          at: b.last_update,
+        };
+      }
+      // Rows already updated by live events are at least as new.
+      for (const [token, row] of Object.entries(state.books)) {
+        const fetched = books[token];
+        if (!fetched || new Date(row.at).getTime() >= new Date(fetched.at).getTime()) books[token] = row;
+      }
+      return { ...state, books };
+    }
+    case "relationships":
+      return { ...state, relationships: action.catalog };
+    case "frames":
+      return applyFrames(state, action.frames, action.receivedAt);
+  }
+}
+
+function applyFrames(state: DashboardState, frames: StreamFrame[], receivedAt: number): DashboardState {
+  let books = state.books;
+  let accounts = state.accounts;
+  let system = state.system;
+  let systemReceivedAt = state.systemReceivedAt;
+  let stream = state.stream;
+  let lastEventAt = state.lastEventAt;
+  const opportunities: DashboardState["opportunities"] = [];
+  const executions: DashboardState["executions"] = [];
+  const riskChecks: RiskCheckEvent[] = [];
+  const killSwitchEvents: DashboardState["killSwitchEvents"] = [];
+  const reconciliations: ReconciliationResultEvent[] = [];
+
+  const touchAccount = (id: string, patch: Partial<AccountSnapshot>) => {
+    const existing = accounts[id];
+    if (!existing) return;
+    if (accounts === state.accounts) accounts = { ...accounts };
+    accounts[id] = { ...existing, ...patch };
+  };
+
+  for (const frame of frames) {
+    switch (frame.type) {
+      case "StreamLagged":
+        stream = { ...stream, lagEvents: stream.lagEvents + frame.skipped, lastLagAt: frame.at };
+        continue;
+      case "StreamError":
+        stream = { ...stream, lastError: frame.message, lastErrorAt: frame.at };
+        continue;
+      case "SystemStatus":
+        system = frame.status;
+        systemReceivedAt = receivedAt;
+        continue;
+      default:
+        break;
+    }
+    lastEventAt = frame.at;
+    switch (frame.type) {
+      case "BookUpdate":
+        if (books === state.books) books = { ...books };
+        books[frame.token_id] = {
+          token_id: frame.token_id,
+          best_bid: frame.best_bid,
+          best_ask: frame.best_ask,
+          best_bid_size: frame.best_bid_size ?? null,
+          best_ask_size: frame.best_ask_size ?? null,
+          at: frame.at,
+        };
+        break;
+      case "OpportunityFound":
+      case "OpportunityRejected":
+        opportunities.push(frame);
+        break;
+      case "StateTransition":
+      case "Fill":
+        executions.push(frame);
+        break;
+      case "RiskCheck":
+        riskChecks.push(frame);
+        break;
+      case "KillSwitchTriggered":
+        killSwitchEvents.push(frame);
+        if (frame.account_id) {
+          touchAccount(frame.account_id, {
+            kill_switch_global_tripped: true,
+            kill_switch: { trigger: frame.trigger, tripped_at: frame.at },
+          });
+        }
+        break;
+      case "KillSwitchReset":
+        killSwitchEvents.push(frame);
+        if (frame.account_id) touchAccount(frame.account_id, { kill_switch_global_tripped: false, kill_switch: null });
+        break;
+      case "ReconciliationResult":
+        reconciliations.push(frame);
+        break;
+    }
   }
 
-  const event = action.event;
-  const next: DashboardState = { ...state, lastEventAt: event.at };
+  return {
+    ...state,
+    books,
+    accounts,
+    system,
+    systemReceivedAt,
+    stream,
+    lastEventAt,
+    opportunities: prependAll(state.opportunities, opportunities),
+    executions: prependAll(state.executions, executions),
+    riskChecks: prependAll(state.riskChecks, riskChecks),
+    killSwitchEvents: prependAll(state.killSwitchEvents, killSwitchEvents),
+    reconciliations: prependAll(state.reconciliations, reconciliations),
+  };
+}
 
-  switch (event.type) {
-    case "BookUpdate":
-      return {
-        ...next,
-        books: {
-          ...state.books,
-          [event.token_id]: {
-            token_id: event.token_id,
-            best_bid: event.best_bid,
-            best_ask: event.best_ask,
-            at: event.at,
-          },
-        },
-      };
-
-    case "OpportunityFound":
-    case "OpportunityRejected":
-      return { ...next, opportunities: prepend(state.opportunities, event) };
-
-    case "StateTransition":
-      return { ...next, executions: prepend(state.executions, event) };
-
-    case "Fill": {
-      const executions = prepend(state.executions, event);
-      const existing = state.accounts[event.account_id];
-      if (!existing) {
-        return { ...next, executions };
-      }
-      return {
-        ...next,
-        executions,
-        accounts: {
-          ...state.accounts,
-          [event.account_id]: applyFillOptimistically(existing, event),
-        },
-      };
-    }
-
-    case "RiskCheck":
-      return { ...next, riskChecks: prepend(state.riskChecks, event) };
-
-    case "KillSwitchTriggered": {
-      const killSwitchEvents = prepend(state.killSwitchEvents, event);
-      if (!event.account_id) {
-        return { ...next, killSwitchEvents };
-      }
-      const existing = state.accounts[event.account_id];
-      if (!existing) return { ...next, killSwitchEvents };
-      return {
-        ...next,
-        killSwitchEvents,
-        accounts: {
-          ...state.accounts,
-          [event.account_id]: { ...existing, kill_switch_global_tripped: true },
-        },
-      };
-    }
-
-    case "KillSwitchReset": {
-      const killSwitchEvents = prepend(state.killSwitchEvents, event);
-      if (!event.account_id) {
-        return { ...next, killSwitchEvents };
-      }
-      const existing = state.accounts[event.account_id];
-      if (!existing) return { ...next, killSwitchEvents };
-      return {
-        ...next,
-        killSwitchEvents,
-        accounts: {
-          ...state.accounts,
-          [event.account_id]: { ...existing, kill_switch_global_tripped: false },
-        },
-      };
-    }
-
-    case "ReconciliationResult":
-      return { ...next, reconciliations: prepend(state.reconciliations, event) };
-
-    default:
-      return next;
-  }
+// Events after which the bridge's authoritative account state (balances,
+// positions, risk counters, kill switches) has changed and should be
+// re-fetched - an event-triggered refresh, never a timer.
+export function framesChangeAccountState(frames: StreamFrame[]): boolean {
+  return frames.some(
+    (f) =>
+      f.type === "Fill" ||
+      f.type === "StateTransition" ||
+      f.type === "KillSwitchTriggered" ||
+      f.type === "KillSwitchReset" ||
+      f.type === "StreamLagged",
+  );
 }

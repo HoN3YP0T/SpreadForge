@@ -1,7 +1,10 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useDashboardState } from "./state/useDashboardState";
 import { useAlerts } from "./state/useAlerts";
+import { useNow } from "./state/useNow";
+import { buildTokenLabels } from "./state/labels";
 import { StatusBar } from "./components/StatusBar";
+import { SystemStrip } from "./components/SystemStrip";
 import { AlertsBar } from "./components/AlertsBar";
 import { CorePerformancePanel } from "./components/CorePerformancePanel";
 import { OpportunityScannerPanel } from "./components/OpportunityScannerPanel";
@@ -10,45 +13,65 @@ import { OrderBookPanel } from "./components/OrderBookPanel";
 import { AccountPanel } from "./components/AccountPanel";
 
 export default function App() {
-  const { state, connected, snapshotError, refreshSnapshot } = useDashboardState();
-  const alerts = useAlerts(state);
-  const [analyticsRefreshKey, setAnalyticsRefreshKey] = useState(0);
+  const { state, connection, snapshotError, refreshSnapshot } = useDashboardState();
+  const nowMs = useNow();
+  const alerts = useAlerts(state, connection, nowMs);
+  const [historyKey, setHistoryKey] = useState(0);
 
-  // Bumped whenever an accepted command changes state (see handleRefresh) -
-  // re-fetches historical analytics in response to a real action rather
-  // than on a timer.
-  const bumpAnalytics = useCallback(() => setAnalyticsRefreshKey((k) => k + 1), []);
-
-  const accounts = useMemo(() => Object.values(state.accounts), [state.accounts]);
-  const globalKillSwitchTripped = useMemo(
-    () => accounts.some((a) => a.kill_switch_global_tripped),
-    [accounts],
-  );
+  // Re-fetch persisted history/analytics when a trade reaches a terminal
+  // state or a command is applied - event-driven, never on a timer.
+  const lastTerminal = useRef<string | null>(null);
+  useEffect(() => {
+    const latest = state.executions.find((e) => e.type === "StateTransition");
+    const key = latest ? `${latest.trade_id}:${latest.to}` : null;
+    if (key && key !== lastTerminal.current) {
+      lastTerminal.current = key;
+      // Give the bridge's async writer a moment to commit the row.
+      const t = setTimeout(() => setHistoryKey((k) => k + 1), 750);
+      return () => clearTimeout(t);
+    }
+  }, [state.executions]);
 
   const handleRefresh = useCallback(() => {
     void refreshSnapshot();
-    bumpAnalytics();
-  }, [refreshSnapshot, bumpAnalytics]);
+    setHistoryKey((k) => k + 1);
+  }, [refreshSnapshot]);
+
+  const accounts = useMemo(
+    () => (state.snapshot ? state.snapshot.accounts.map((a) => state.accounts[a.account.id] ?? a) : []),
+    [state.snapshot, state.accounts],
+  );
+  const labels = useMemo(() => buildTokenLabels(state.relationships), [state.relationships]);
+  const system = state.system;
+  const feedHealthy = system?.orchestrator.configured && system.feed ? system.feed.healthy : null;
 
   return (
     <div className="app">
-      <StatusBar
-        connected={connected}
-        snapshot={state.snapshot}
-        globalKillSwitchTripped={globalKillSwitchTripped}
-        onRefresh={handleRefresh}
-      />
-      {snapshotError && <div className="error-banner">/api/state: {snapshotError}</div>}
+      <StatusBar connection={connection} system={system} nowMs={nowMs} onRefresh={handleRefresh} />
+      {snapshotError && (
+        <div className="error-banner">
+          Cannot load state from the bridge: {snapshotError}
+          {state.snapshot ? " - showing the last snapshot received." : ""}
+        </div>
+      )}
+      <SystemStrip system={system} receivedAt={state.systemReceivedAt} nowMs={nowMs} />
       <AlertsBar alerts={alerts} />
 
       <div className="panel-grid">
-        <CorePerformancePanel thresholds={state.snapshot?.strategy_thresholds} refreshKey={analyticsRefreshKey} />
-        <OpportunityScannerPanel opportunities={state.opportunities} />
-        <LiveExecutionPanel executions={state.executions} />
-        <OrderBookPanel books={state.books} />
+        <CorePerformancePanel
+          thresholds={state.snapshot?.strategy_thresholds}
+          enforced={state.snapshot?.enforced_thresholds ?? []}
+          persistenceEnabled={system?.persistence.enabled}
+          refreshKey={historyKey}
+        />
+        <OpportunityScannerPanel opportunities={state.opportunities} catalog={state.relationships} accounts={state.accounts} />
+        <LiveExecutionPanel executions={state.executions} accounts={state.accounts} labels={labels} historyKey={historyKey} />
+        <OrderBookPanel books={state.books} labels={labels} feedHealthy={feedHealthy} nowMs={nowMs} />
         <AccountPanel
           accounts={accounts}
-          liveModeUnlocked={state.snapshot?.live_mode_unlocked ?? false}
+          liveModeUnlocked={system?.live_mode_unlocked ?? false}
+          credentialStorageAvailable={system?.credential_storage_available ?? false}
+          labels={labels}
           onRefresh={handleRefresh}
         />
       </div>

@@ -383,3 +383,164 @@ form.inline select {
   font-style: italic;
   padding: 8px 0;
 }
+
+/* ---- audit additions: status/provenance, validation, detail rows ---- */
+
+.status-error {
+  position: absolute;
+  right: 14px;
+  top: 100%;
+  margin-top: 2px;
+  z-index: 5;
+  max-width: 60vw;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.system-strip {
+  display: grid;
+  grid-template-columns: 1.3fr 1.6fr 0.8fr 0.6fr;
+  gap: 1px;
+  background: var(--border);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.sys-cell {
+  background: var(--bg-1);
+  padding: 5px 12px;
+  min-width: 0;
+}
+
+.sys-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.sys-state {
+  margin-left: auto;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+}
+
+.sys-body {
+  font-size: 10.5px;
+  margin-top: 2px;
+  line-height: 1.4;
+}
+
+.tone-green {
+  color: var(--green);
+}
+.tone-amber {
+  color: var(--amber);
+}
+.tone-red {
+  color: var(--red);
+}
+.tone-gray {
+  color: var(--text-2);
+}
+
+.tile-sub {
+  font-size: 10px;
+  color: var(--text-2);
+  margin-top: 2px;
+}
+
+.note {
+  background: var(--bg-2);
+  border-left: 2px solid var(--amber);
+  color: var(--text-1);
+  font-size: 11px;
+  padding: 4px 8px;
+  margin-bottom: 8px;
+}
+
+input.invalid {
+  border-color: var(--red);
+}
+
+.threshold-grid {
+  grid-template-columns: repeat(2, 1fr);
+}
+
+.threshold-field {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.threshold-field input {
+  width: 100%;
+}
+
+.k.strike {
+  text-decoration: line-through;
+  text-decoration-color: var(--text-2);
+}
+
+.badge.tiny {
+  font-size: 9px;
+  padding: 0 4px;
+  margin-left: 4px;
+  text-decoration: none;
+}
+
+tr.clickable {
+  cursor: pointer;
+}
+
+tr.clickable:hover td {
+  background: var(--bg-2);
+}
+
+tr.detail-row td {
+  white-space: normal;
+  background: var(--bg-0);
+}
+
+.detail {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+  padding: 4px 0;
+}
+
+table.inner th {
+  position: static;
+  background: transparent;
+}
+
+table.inner td {
+  font-size: 11px;
+}
+
+tr.row-bad td {
+  background: rgba(255, 92, 92, 0.08);
+}
+
+.account-card.card-bad {
+  border-color: rgba(255, 92, 92, 0.6);
+}
+
+.kill-info {
+  background: rgba(255, 92, 92, 0.08);
+  border-radius: 3px;
+  padding: 6px 8px;
+  margin-bottom: 6px;
+  font-size: 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+@media (max-width: 1100px) {
+  .system-strip {
+    grid-template-columns: 1fr 1fr;
+  }
+}
